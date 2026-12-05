@@ -119,7 +119,10 @@ pub enum ClipboardAction {
     Close,
     /// Close animation finished; drop the popup immediately.
     DropNow,
-    Select { id: u64, target_hwnd: isize },
+    Select {
+        id: u64,
+        target_hwnd: isize,
+    },
     TogglePin(u64),
     Delete(u64),
     ClearRecent,
@@ -301,8 +304,9 @@ impl ClipboardPopup {
                 GetWindowThreadProcessId(fg, None)
             };
             let cur_tid = GetCurrentThreadId();
-            let attached =
-                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
@@ -1388,7 +1392,10 @@ fn draw_bgra_thumb(
     thumb: &muelle_shell::icons::IconImage,
     dest: D2D_RECT_F,
 ) {
-    if thumb.width == 0 || thumb.height == 0 || thumb.bgra.len() < (thumb.width * thumb.height * 4) as usize {
+    if thumb.width == 0
+        || thumb.height == 0
+        || thumb.bgra.len() < (thumb.width * thumb.height * 4) as usize
+    {
         return;
     }
     let props = D2D1_BITMAP_PROPERTIES1 {
@@ -1485,11 +1492,9 @@ fn relative_time(timestamp_ms: i64, now_ms: i64) -> String {
 fn compute_rect(anchor: ClipboardAnchor, width_px: i32, height_px: i32, gap_px: i32) -> RECT {
     let (mut left, mut top, work) = match anchor {
         ClipboardAnchor::Cursor { x, y, work_area } => (x + 8, y + 8, work_area),
-        ClipboardAnchor::MenuBar { button, work_area } => (
-            button.right - width_px,
-            button.bottom + gap_px,
-            work_area,
-        ),
+        ClipboardAnchor::MenuBar { button, work_area } => {
+            (button.right - width_px, button.bottom + gap_px, work_area)
+        }
         ClipboardAnchor::Dock {
             screen,
             work_area,

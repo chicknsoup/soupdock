@@ -239,7 +239,10 @@ fn min_button_under(pt: POINT) -> Option<(isize, RECT, MinButton)> {
         )
         .ok()?;
         // Fast reject: caption buttons live in the top-right corner.
-        if pt.y < frame.top || pt.y - frame.top > 96 || pt.x > frame.right || frame.right - pt.x > 480
+        if pt.y < frame.top
+            || pt.y - frame.top > 96
+            || pt.x > frame.right
+            || frame.right - pt.x > 480
         {
             return None;
         }

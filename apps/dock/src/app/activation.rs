@@ -830,7 +830,9 @@ impl App {
                     };
                     let seconds = self.config.genie_speed.seconds();
                     let flight = if armed {
-                        Flight::arm_captured_image(&self.gfx, hwnd, image, frame, slot, placement, seconds)
+                        Flight::arm_captured_image(
+                            &self.gfx, hwnd, image, frame, slot, placement, seconds,
+                        )
                     } else {
                         Flight::start_captured_image(
                             &self.gfx, hwnd, image, frame, slot, placement, seconds, true,

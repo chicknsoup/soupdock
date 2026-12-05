@@ -23,9 +23,9 @@ use windows::{
             WindowsAndMessaging::{
                 ASFW_ANY, AllowSetForegroundWindow, FindWindowW, GWL_EXSTYLE, GetForegroundWindow,
                 GetShellWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-                IsWindow, IsWindowVisible, PostMessageW, SC_MINIMIZE, SMTO_ABORTIFHUNG, SW_MINIMIZE,
-                SW_RESTORE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+                IsWindow, IsWindowVisible, PostMessageW, SC_MINIMIZE, SMTO_ABORTIFHUNG,
+                SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
                 SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow,
                 WM_CLOSE, WM_NULL, WM_SYSCOMMAND, WS_EX_TOPMOST,
             },

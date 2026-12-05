@@ -34,14 +34,14 @@ use windows::{
         },
         UI::{
             Input::KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
                 SendInput, VIRTUAL_KEY, VK_CONTROL,
             },
             Shell::{DROPFILES, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
-                ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW,
-                DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW, HWND_MESSAGE,
-                IsWindow, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+                ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                DispatchMessageW, GetForegroundWindow, GetMessageW, HWND_MESSAGE, IsWindow, MSG,
+                PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
                 TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE,
                 WM_DESTROY, WNDCLASSW,
             },
@@ -685,16 +685,16 @@ fn read_bytes(format: u32) -> Option<Vec<u8>> {
 
 /// Password managers set these formats to keep secrets out of clipboard history.
 fn is_private() -> bool {
-    if available(format_id(w!("ExcludeClipboardContentFromMonitorProcessing")))
-        || available(format_id(w!("Clipboard Viewer Ignore")))
+    if available(format_id(w!(
+        "ExcludeClipboardContentFromMonitorProcessing"
+    ))) || available(format_id(w!("Clipboard Viewer Ignore")))
     {
         return true;
     }
     let history = format_id(w!("CanIncludeInClipboardHistory"));
     available(history)
-        && read_bytes(history).is_some_and(|b| {
-            b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0
-        })
+        && read_bytes(history)
+            .is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0)
 }
 
 fn capture_clipboard(owner: HWND, state: &SharedState) {
@@ -872,11 +872,7 @@ fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn write_clipboard(
-    owner: HWND,
-    own_seq: &AtomicU32,
-    content: &ClipContent,
-) -> Result<(), String> {
+fn write_clipboard(owner: HWND, own_seq: &AtomicU32, content: &ClipContent) -> Result<(), String> {
     let _guard = open_clipboard(owner)?;
     // SAFETY: Clipboard is open and owned by us.
     unsafe {

@@ -8,8 +8,7 @@ use crate::{assets::fallback_name, strings::text};
 
 use super::{
     App, Asset, CLIPBOARD_ID, GROUP_LABEL_CHARS, Role, START_ID, WINDOW_TITLE_CHARS,
-    preferences::explorer_id,
-    shorten, window_of,
+    preferences::explorer_id, shorten, window_of,
 };
 
 impl App {

@@ -440,7 +440,10 @@ impl Funnel {
         let base = &snap.levels[0];
         let span_y = span(&shape);
         let (draw_t, draw_b) = span_y.map_or((0, 0), |(t, b)| {
-            (((t - oy).floor() as i32).max(0), ((b - oy).ceil() as i32).min(h))
+            (
+                ((t - oy).floor() as i32).max(0),
+                ((b - oy).ceil() as i32).min(h),
+            )
         });
         let (lo, hi) = (prev_t.max(0).min(draw_t), prev_b.min(h).max(draw_b));
 
@@ -563,8 +566,8 @@ impl Funnel {
             bottom: 1,
         });
         while start.elapsed() < hold + fade {
-            let k = (start.elapsed().saturating_sub(hold).as_secs_f32() / fade.as_secs_f32())
-                .min(1.0);
+            let k =
+                (start.elapsed().saturating_sub(hold).as_secs_f32() / fade.as_secs_f32()).min(1.0);
             let alpha = (255.0 * (1.0 - k * k * (3.0 - 2.0 * k))).round() as u8;
             self.present(alpha, one);
             // SAFETY: Synchronizes with DWM vblank.
@@ -584,15 +587,7 @@ impl Drop for Funnel {
     }
 }
 
-fn draw_row(
-    snap: &Snap,
-    line: &mut [u32],
-    v: f32,
-    l: f32,
-    r: f32,
-    squeeze: f32,
-    cover_y: f32,
-) {
+fn draw_row(snap: &Snap, line: &mut [u32], v: f32, l: f32, r: f32, squeeze: f32, cover_y: f32) {
     let lv = (squeeze.max(1.0).log2() as usize).min(snap.levels.len() - 1);
     let level = &snap.levels[lv];
     let sy = (v * level.h as f32 - 0.5).clamp(0.0, (level.h - 1) as f32);
@@ -601,7 +596,10 @@ fn draw_row(
     let row0 = &level.px[y0 * level.w..][..level.w];
     let row1 = &level.px[(y0 + 1).min(level.h - 1) * level.w..][..level.w];
     let step = level.w as f32 / (r - l);
-    let (x0, x1) = ((l.floor() as i32).max(0), (r.ceil() as i32).min(line.len() as i32));
+    let (x0, x1) = (
+        (l.floor() as i32).max(0),
+        (r.ceil() as i32).min(line.len() as i32),
+    );
     let mut sx = (((x0 as f32 + 0.5 - l) * step - 0.5) * 65536.0) as i64;
     let inc = (step * 65536.0) as i64;
     let max = ((level.w - 1) as i64) << 16;

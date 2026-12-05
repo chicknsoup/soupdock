@@ -231,9 +231,7 @@ impl App {
             | Role::Start
             | Role::Window
             | Role::Shortcuts
-            | Role::Clipboard => {
-                DropAction::Nothing
-            }
+            | Role::Clipboard => DropAction::Nothing,
         }
     }
 

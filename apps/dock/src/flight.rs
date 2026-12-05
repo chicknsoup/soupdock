@@ -735,7 +735,11 @@ fn launch(
     opacity.SetDuration(duration)?;
     for step in 0..=KEYFRAMES {
         let progress = step as f32 / KEYFRAMES as f32;
-        opacity.InsertKeyFrameWithEasingFunction(progress, Genie::opacity(at(progress)), &linear)?;
+        opacity.InsertKeyFrameWithEasingFunction(
+            progress,
+            Genie::opacity(at(progress)),
+            &linear,
+        )?;
     }
     root.StartAnimation(h!("Opacity"), &opacity)?;
     Ok(())
@@ -1094,7 +1098,9 @@ impl Flight {
         seconds: f32,
         flush_dwm: bool,
     ) -> Option<Self> {
-        Self::create_captured(gfx, hwnd, raw, frame, slot, placement, seconds, flush_dwm, false)
+        Self::create_captured(
+            gfx, hwnd, raw, frame, slot, placement, seconds, flush_dwm, false,
+        )
     }
 
     /// Presents the `t = 0` strips without launching yet (`Phase::Armed`), so a
