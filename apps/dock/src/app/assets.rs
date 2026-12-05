@@ -7,7 +7,8 @@ use muelle_shell::{icons::IconImage, recycle_bin, tracker};
 use crate::{assets::fallback_name, strings::text};
 
 use super::{
-    App, Asset, GROUP_LABEL_CHARS, Role, START_ID, WINDOW_TITLE_CHARS, preferences::explorer_id,
+    App, Asset, CLIPBOARD_ID, GROUP_LABEL_CHARS, Role, START_ID, WINDOW_TITLE_CHARS,
+    preferences::explorer_id,
     shorten, window_of,
 };
 
@@ -113,7 +114,7 @@ impl App {
             } else {
                 ""
             };
-            let visual = if id == START_ID || window_of(id).is_some() {
+            let visual = if id == START_ID || id == CLIPBOARD_ID || window_of(id).is_some() {
                 None
             } else {
                 self.icons.get(id, variant)
@@ -137,6 +138,22 @@ impl App {
             if id == START_ID {
                 let icon = self.gfx.start_brush_styled(wanted, icon_style, light).ok();
                 let label = self.gfx.label_brush(text().start, scale, light, edge).ok();
+                self.assets.insert(
+                    id.clone(),
+                    Asset {
+                        icon,
+                        label,
+                        drawn_for: Vec::new(),
+                    },
+                );
+                continue;
+            }
+            if id == CLIPBOARD_ID {
+                let icon = self
+                    .gfx
+                    .clipboard_brush_styled(wanted, icon_style, light)
+                    .ok();
+                let label = self.gfx.label_brush("Clipboard", scale, light, edge).ok();
                 self.assets.insert(
                     id.clone(),
                     Asset {

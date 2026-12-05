@@ -40,7 +40,8 @@ use crate::{
 
 use super::{
     APP_BADGES_CHANGED, APPBAR_CALLBACK, ASSETS_DELAY_MS, ASSETS_READY, ASSETS_TIMER, App,
-    BIN_CHANGED, BIN_DELAY_MS, BIN_STATE, BIN_TIMER, BREAK_TIMER, CONFIG_CHANGED, DOCK_MOVED,
+    BIN_CHANGED, BIN_DELAY_MS, BIN_STATE, BIN_TIMER, BREAK_TIMER, CLIPBOARD_HOTKEY_ID,
+    CLIPBOARD_UPDATED, CONFIG_CHANGED, DOCK_MOVED,
     DRAG_CANCELLED, DRAG_TIMER, DROP_RUN, EDGE_TIMER, FULLSCREEN_TIMER, HEALTH_CHECK, HIDE_TIMER,
     HSHELL_FLASH, HSHELL_LANGUAGE, HSHELL_REDRAW, HSHELL_RUDEAPPACTIVATED, HSHELL_WINDOWACTIVATED,
     HSHELL_WINDOWDESTROYED, LAST_FRONT, LEAVE_TIMER, MASCOT_TIMER, Outside,
@@ -203,6 +204,11 @@ fn press_menu_bar(app: &mut App, window: isize, x: f32, y: f32) -> Result<Option
     if let Some(button) = on(app, window, |bar| bar.system_menu_button(x, y)) {
         return app.system_menu(button);
     }
+    if let Some(button) = on(app, window, |bar| bar.clipboard_button(x, y)) {
+        app.toggle_clipboard_from_menubar(button)?;
+        return Ok(None);
+    }
+    app.close_clipboard();
     // The clock opens Muelle's calendar unless Settings turns it off or
     // names something else for the clock to open.
     let calendar = app.config.calendar && app.config.menu_bar_clock_target.is_none();
@@ -1167,11 +1173,100 @@ pub fn on_secondary_dock_input(hwnd: HWND, msg: u32, l: LPARAM) {
                     Ok(super::window_of(&id).and_then(|w| app.activating(vec![w])))
                 }
                 super::Role::Folder | super::Role::Trash => Ok(Some(Outside::Open(id))),
+                super::Role::Clipboard => {
+                    app.toggle_clipboard_from_dock(screen, work_area, edge, scale)?;
+                    Ok(None)
+                }
                 super::Role::Shortcuts => app.folder_menu(id),
                 super::Role::Group => Ok(None),
             },
         }
     });
+}
+
+pub fn on_clipboard_popup_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) {
+    use crate::clipboard_popup::ClipboardAction;
+    with_app("portapapeles", |app| {
+        let action = {
+            let Some(popup) = &mut app.clipboard_popup else {
+                return Ok(());
+            };
+            if popup.hwnd() != hwnd {
+                return Ok(());
+            }
+            popup.handle_message(&app.gfx, msg, w, l)?
+        };
+        let Some(action) = action else {
+            return Ok(());
+        };
+        match action {
+            ClipboardAction::Close => {
+                app.close_clipboard();
+            }
+            ClipboardAction::DropNow => {
+                app.drop_clipboard();
+            }
+            ClipboardAction::Select { id, target_hwnd } => {
+                app.drop_clipboard();
+                if let Some(mgr) = &app.clipboard_manager {
+                    let target = HWND(target_hwnd as *mut core::ffi::c_void);
+                    if let Err(err) = mgr.paste(id, target, app.config.clipboard_auto_paste) {
+                        eprintln!("muelle: clipboard paste: {err}");
+                    }
+                }
+            }
+            ClipboardAction::TogglePin(id) => {
+                if let Some(mgr) = &app.clipboard_manager {
+                    mgr.toggle_pin(id);
+                }
+            }
+            ClipboardAction::Delete(id) => {
+                if let Some(mgr) = &app.clipboard_manager {
+                    mgr.delete(id);
+                }
+            }
+            ClipboardAction::ClearRecent => {
+                if let Some(mgr) = &app.clipboard_manager {
+                    mgr.clear_recent();
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+fn monitor_metrics_at(pt: POINT) -> (windows::Win32::Foundation::RECT, f32) {
+    use windows::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+        UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+    };
+    // SAFETY: Standard Win32 monitor/DPI queries with initialized structs.
+    unsafe {
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(mon, &mut info).as_bool() {
+            info.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        };
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let scale = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0
+        {
+            dx as f32 / 96.0
+        } else {
+            1.0
+        };
+        (work, scale)
+    }
 }
 
 pub fn on_start_menu_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) {
@@ -1373,6 +1468,236 @@ impl App {
             if let Some(menu) = &mut self.start_menu {
                 menu.set_catalog(&self.gfx, catalog, win_pinned)?;
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_clipboard_service(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
+        };
+        // SAFETY: Always unregister any prior hotkey before applying new settings.
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.input), CLIPBOARD_HOTKEY_ID);
+        }
+        if !self.config.clipboard {
+            self.clipboard_popup = None;
+            self.clipboard_manager = None;
+            return;
+        }
+        if let Some(mgr) = &self.clipboard_manager {
+            mgr.set_max_recent(self.config.clipboard_max_items as usize);
+        } else {
+            match muelle_shell::clipboard::ClipboardManager::start(
+                self.config.clipboard_max_items as usize,
+                self.input,
+                CLIPBOARD_UPDATED,
+            ) {
+                Ok(mgr) => self.clipboard_manager = Some(mgr),
+                Err(error) => eprintln!("muelle: clipboard: {error}"),
+            }
+        }
+        if let Some(hotkey) = self.config.clipboard_shortcut() {
+            // SAFETY: Registers global shortcut on our dock input HWND.
+            unsafe {
+                if let Err(error) = RegisterHotKey(
+                    Some(self.input),
+                    CLIPBOARD_HOTKEY_ID,
+                    HOT_KEY_MODIFIERS(hotkey.modifiers),
+                    hotkey.key,
+                ) {
+                    eprintln!("muelle: clipboard hotkey `{}`: {error}", self.config.clipboard_hotkey);
+                }
+            }
+        }
+    }
+
+    fn on_clipboard_updated(&mut self) -> Result<()> {
+        if let (Some(popup), Some(mgr)) = (&mut self.clipboard_popup, &self.clipboard_manager) {
+            popup.update_entries(&self.gfx, mgr.entries())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_clipboard(&mut self) {
+        let Some(popup) = &mut self.clipboard_popup else {
+            return;
+        };
+        if popup.is_closing() {
+            return;
+        }
+        match popup.begin_close() {
+            Ok(true) => self.release_clipboard_button(),
+            Ok(false) => self.drop_clipboard(),
+            Err(error) => {
+                eprintln!("muelle: clipboard close: {error:#}");
+                self.drop_clipboard();
+            }
+        }
+    }
+
+    pub(super) fn drop_clipboard(&mut self) {
+        if self.clipboard_popup.take().is_some() {
+            self.release_clipboard_button();
+        }
+    }
+
+    fn release_clipboard_button(&mut self) {
+        if let Some(bar) = &mut self.menubar
+            && let Err(error) = bar.each_bar(|bar| bar.set_clipboard(&self.gfx, false))
+        {
+            eprintln!("muelle: clipboard button: {error:#}");
+        }
+    }
+
+    fn toggle_clipboard_at_cursor(&mut self) -> Result<()> {
+        if self
+            .clipboard_popup
+            .as_ref()
+            .is_some_and(|popup| !popup.is_closing())
+        {
+            self.close_clipboard();
+            return Ok(());
+        }
+        let mut pt = POINT::default();
+        // SAFETY: Standard Win32 cursor query.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+        }
+        let (work_area, scale) = monitor_metrics_at(pt);
+        self.open_clipboard_popup(
+            crate::clipboard_popup::ClipboardAnchor::Cursor {
+                x: pt.x,
+                y: pt.y,
+                work_area,
+            },
+            scale,
+            None,
+        )
+    }
+
+    fn toggle_clipboard_from_menubar(
+        &mut self,
+        button: windows::Win32::Foundation::RECT,
+    ) -> Result<()> {
+        if self
+            .clipboard_popup
+            .as_ref()
+            .is_some_and(|popup| !popup.is_closing())
+        {
+            self.close_clipboard();
+            return Ok(());
+        }
+        let pt = POINT {
+            x: (button.left + button.right) / 2,
+            y: button.bottom,
+        };
+        let (work_area, scale) = monitor_metrics_at(pt);
+        self.open_clipboard_popup(
+            crate::clipboard_popup::ClipboardAnchor::MenuBar { button, work_area },
+            scale,
+            Some(button),
+        )
+    }
+
+    pub(super) fn toggle_clipboard_from_primary_dock(&mut self) -> Result<()> {
+        let Some(stage) = self.stage.as_ref() else {
+            return Ok(());
+        };
+        let screen = stage.key.screen;
+        let work_area = windows::Win32::Foundation::RECT {
+            top: screen.top + stage.key.top_inset,
+            ..screen
+        };
+        let edge = stage.key.edge;
+        let scale = stage.key.scale;
+        self.toggle_clipboard_from_dock(screen, work_area, edge, scale)
+    }
+
+    fn toggle_clipboard_from_dock(
+        &mut self,
+        screen: windows::Win32::Foundation::RECT,
+        work_area: windows::Win32::Foundation::RECT,
+        edge: muelle_core::frame::DockEdge,
+        scale: f32,
+    ) -> Result<()> {
+        if self
+            .clipboard_popup
+            .as_ref()
+            .is_some_and(|popup| !popup.is_closing())
+        {
+            self.close_clipboard();
+            return Ok(());
+        }
+        let mut pt = POINT::default();
+        // SAFETY: Standard Win32 cursor query for anchoring above the clicked Dock icon.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+        }
+        let dock_thickness_px = ((self.config.icon_size as f32 + 28.0) * scale).round() as i32;
+        self.open_clipboard_popup(
+            crate::clipboard_popup::ClipboardAnchor::Dock {
+                screen,
+                work_area,
+                edge,
+                dock_thickness_px,
+                anchor_x: pt.x,
+                anchor_y: pt.y,
+            },
+            scale,
+            None,
+        )
+    }
+
+    fn open_clipboard_popup(
+        &mut self,
+        anchor: crate::clipboard_popup::ClipboardAnchor,
+        scale: f32,
+        menubar_button: Option<windows::Win32::Foundation::RECT>,
+    ) -> Result<()> {
+        if !self.config.clipboard {
+            return Ok(());
+        }
+        self.drop_clipboard();
+        self.close_calendar();
+        self.close_control_center();
+        self.close_tray_menu();
+        self.close_preview();
+        self.close_group_view();
+        if let Some(bar) = &mut self.menubar {
+            bar.dismiss_panels(&self.gfx)?;
+        }
+        let Some(mgr) = &self.clipboard_manager else {
+            return Ok(());
+        };
+        // Capture current foreground window BEFORE our popup takes focus, so we can paste back into it.
+        // SAFETY: Read-only foreground window query.
+        let target_hwnd = unsafe {
+            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            if fg == self.visual || fg == self.input {
+                HWND(std::ptr::null_mut())
+            } else {
+                fg
+            }
+        };
+        let look = if menubar_button.is_some() {
+            crate::appearance::menu_bar()
+        } else {
+            self.stage
+                .as_ref()
+                .map_or_else(crate::appearance::menu_bar, |s| s.key.look)
+        };
+        let popup = crate::clipboard_popup::ClipboardPopup::open(
+            &self.gfx,
+            look,
+            scale,
+            anchor,
+            mgr.entries(),
+            target_hwnd,
+        )?;
+        self.clipboard_popup = Some(popup);
+        if let (Some(button), Some(bar)) = (menubar_button, &mut self.menubar) {
+            bar.bar_at(button).set_clipboard(&self.gfx, true)?;
         }
         Ok(())
     }
@@ -1791,6 +2116,12 @@ pub(super) unsafe extern "system" fn wndproc(
                 }
                 Ok(())
             });
+        }
+        WM_HOTKEY if w.0 == CLIPBOARD_HOTKEY_ID as usize => {
+            with_app("portapapeles", App::toggle_clipboard_at_cursor);
+        }
+        CLIPBOARD_UPDATED => {
+            with_app("portapapeles", App::on_clipboard_updated);
         }
         WIDGET_MEDIA_CHANGED => {
             with_app("medios de widgets", |app| {

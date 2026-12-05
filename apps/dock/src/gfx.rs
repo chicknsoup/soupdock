@@ -1144,6 +1144,55 @@ impl Gfx {
         })
     }
 
+    pub fn clipboard_brush_styled(
+        &self,
+        side: u32,
+        style: IconStyle,
+        light: bool,
+    ) -> Result<CompositionSurfaceBrush> {
+        let size = side as f32;
+        if style.shape != IconShape::Original {
+            let inset = size * 0.02;
+            let tile_side = size - 2.0 * inset;
+            let radius = icon_tile_radius(tile_side, style);
+            let pad = tile_side * (style.padding as f32 / 100.0);
+            let shape = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: inset,
+                    top: inset,
+                    right: size - inset,
+                    bottom: size - inset,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let bg = icon_background_color(style, light, None);
+            return self.draw(side, side, |dc| {
+                draw_uniform_icon_frame(dc, shape, size, bg, light, |dc| {
+                    let inner_side = (tile_side - 2.0 * pad).max(4.0);
+                    let inner_inset = inset + pad;
+                    let inner_tile = D2D_RECT_F {
+                        left: inner_inset,
+                        top: inner_inset,
+                        right: inner_inset + inner_side,
+                        bottom: inner_inset + inner_side,
+                    };
+                    draw_clipboard_glyph(dc, inner_tile, inner_side)
+                })
+            });
+        }
+        self.draw(side, side, |dc| {
+            let inset = size * 0.08;
+            let tile = D2D_RECT_F {
+                left: inset,
+                top: inset,
+                right: size - inset,
+                bottom: size - inset,
+            };
+            draw_clipboard_glyph(dc, tile, size - 2.0 * inset)
+        })
+    }
+
     /// Plain text on a transparent background (menu bar).
     pub fn text_brush(&self, text: &str, scale: f32, bold: bool, ink: Ink) -> Result<LabelBrush> {
         self.text_brush_sized(text, scale, 13.0, bold, ink)
@@ -1878,6 +1927,106 @@ fn draw_uniform_icon_frame(
                 radiusY: (shape.radiusY - half).max(0.0),
             };
             dc.DrawRoundedRectangle(&rim_shape, &rim, stroke, None);
+        }
+    }
+    Ok(())
+}
+
+fn draw_clipboard_glyph(dc: &ID2D1DeviceContext, tile: D2D_RECT_F, side: f32) -> Result<()> {
+    let radius = side * 0.225;
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgb(0.98, 0.72, 0.28, 1.0),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgb(0.90, 0.45, 0.12, 1.0),
+        },
+    ];
+    // SAFETY: Brushes and shapes live for the duration of this drawing pass.
+    unsafe {
+        let collection = dc.CreateGradientStopCollection(
+            &stops,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+            D2D1_EXTEND_MODE_CLAMP,
+            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+        )?;
+        let gradient = dc.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 {
+                    X: 0.0,
+                    Y: tile.top,
+                },
+                endPoint: Vector2 {
+                    X: 0.0,
+                    Y: tile.bottom,
+                },
+            },
+            None,
+            &collection,
+        )?;
+        dc.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: tile,
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &gradient,
+        );
+
+        let paper = dc.CreateSolidColorBrush(&rgb(1.0, 1.0, 1.0, 0.96), None)?;
+        let clip_brush = dc.CreateSolidColorBrush(&rgb(0.95, 0.96, 0.98, 0.98), None)?;
+        let line_brush = dc.CreateSolidColorBrush(&rgb(0.84, 0.48, 0.18, 0.78), None)?;
+
+        let board = D2D_RECT_F {
+            left: tile.left + side * 0.23,
+            top: tile.top + side * 0.25,
+            right: tile.right - side * 0.23,
+            bottom: tile.bottom - side * 0.18,
+        };
+        dc.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: board,
+                radiusX: side * 0.07,
+                radiusY: side * 0.07,
+            },
+            &paper,
+        );
+
+        let clip = D2D_RECT_F {
+            left: tile.left + side * 0.36,
+            top: tile.top + side * 0.16,
+            right: tile.right - side * 0.36,
+            bottom: tile.top + side * 0.30,
+        };
+        dc.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: clip,
+                radiusX: side * 0.05,
+                radiusY: side * 0.05,
+            },
+            &clip_brush,
+        );
+
+        for (i, width_frac) in [(0, 0.36_f32), (1, 0.36), (2, 0.24)] {
+            let y = board.top + side * (0.16 + i as f32 * 0.11);
+            let line = D2D_RECT_F {
+                left: board.left + side * 0.09,
+                top: y,
+                right: board.left + side * (0.09 + width_frac),
+                bottom: y + (side * 0.045).max(1.5),
+            };
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: line,
+                    radiusX: side * 0.02,
+                    radiusY: side * 0.02,
+                },
+                &line_brush,
+            );
         }
     }
     Ok(())

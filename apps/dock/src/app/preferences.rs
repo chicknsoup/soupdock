@@ -152,6 +152,7 @@ pub(super) fn fixed_item_preference(role: Role) -> Option<&'static str> {
     match role {
         Role::Start => Some("showStart"),
         Role::Folder => Some("showDownloads"),
+        Role::Clipboard => Some("showClipboard"),
         Role::Trash => Some("showTrash"),
         _ => None,
     }
@@ -241,6 +242,7 @@ impl App {
         self.calm_windows();
         self.sync_win_d_hook();
         self.sync_title_bar_hook();
+        self.sync_clipboard_service();
         self.refresh()?;
         if hiding_changed {
             // refresh has recomputed overlap for the new policy and geometry.
@@ -357,6 +359,7 @@ impl App {
             clock_seconds: self.config.menu_bar_clock_seconds,
             battery_percentage: self.config.menu_bar_battery_percentage,
             tray_monochrome: self.config.tray_icons_monochrome,
+            clipboard: self.config.clipboard,
         };
         if !self.config.menu_bar {
             self.drop_control_center();

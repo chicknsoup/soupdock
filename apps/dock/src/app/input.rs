@@ -355,6 +355,10 @@ impl App {
             }
             Role::Window => window_of(&id).and_then(|hwnd| self.activating(vec![hwnd])),
             Role::Shortcuts => self.folder_menu(id)?,
+            Role::Clipboard => {
+                self.toggle_clipboard_from_primary_dock()?;
+                None
+            }
             Role::Folder | Role::Trash => Some(Outside::Open(id)),
         })
     }

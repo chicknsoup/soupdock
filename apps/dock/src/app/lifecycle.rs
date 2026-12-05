@@ -289,6 +289,8 @@ pub fn run() -> Result<()> {
             start_menu_catalog_loading: false,
             secondary_docks: Vec::new(),
             widgets: None,
+            clipboard_manager: None,
+            clipboard_popup: None,
             win_d_hook: 0,
             win_d_batch: Vec::new(),
             win_d_restore_order: Vec::new(),
@@ -373,6 +375,7 @@ pub fn run() -> Result<()> {
         }
         app.sync_win_d_hook();
         app.sync_title_bar_hook();
+        app.sync_clipboard_service();
 
         // The shell notifies this window when a window is created, closed,
         // activated, or requests attention.

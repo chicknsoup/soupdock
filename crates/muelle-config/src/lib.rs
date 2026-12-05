@@ -261,6 +261,16 @@ pub struct Config {
     pub search: SearchConfig,
     /// Desktop widgets and their overlay shortcut.
     pub widgets: WidgetsConfig,
+    /// Native clipboard history manager (Menu Bar icon, Dock icon, and global hotkey).
+    pub clipboard: bool,
+    /// Show the Clipboard Manager icon in the right section of the dock.
+    pub show_clipboard: bool,
+    /// Global shortcut to open the Clipboard Manager at the cursor (e.g. `Alt+V`).
+    pub clipboard_hotkey: String,
+    /// Maximum number of unpinned recent clipboard items kept in memory.
+    pub clipboard_max_items: u32,
+    /// Automatically send `Ctrl+V` to paste into the previously focused window when selecting an item.
+    pub clipboard_auto_paste: bool,
     // Retired switches, whose saved values are ignored: the attention
     // indicator follows Windows' own "Show badges on taskbar apps"; icons
     // always bounce for attention; window previews always have a close
@@ -657,6 +667,15 @@ impl Config {
             .filter(|file| !file.is_empty());
         self.search = self.search.sanitized();
         self.widgets = self.widgets.sanitized();
+        self.clipboard_max_items = self.clipboard_max_items.clamp(5, 200);
+        let trimmed_clip = self.clipboard_hotkey.trim();
+        if !trimmed_clip.is_empty() {
+            self.clipboard_hotkey = Hotkey::parse(trimmed_clip)
+                .unwrap_or(DEFAULT_CLIPBOARD_HOTKEY)
+                .describe();
+        } else {
+            self.clipboard_hotkey.clear();
+        }
         self.weather_location = self.weather_location.filter(|location| location.valid());
         self.weather_city = self.weather_city.filter(WeatherCity::valid);
         self.weather_auto_city = self.weather_auto_city.filter(|city| {
@@ -696,7 +715,22 @@ impl Config {
             1.0
         }
     }
+
+    /// Parsed global hotkey for the Clipboard Manager, if non-empty and valid.
+    #[must_use]
+    pub fn clipboard_shortcut(&self) -> Option<Hotkey> {
+        let trimmed = self.clipboard_hotkey.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Hotkey::parse(trimmed)
+    }
 }
+
+pub const DEFAULT_CLIPBOARD_HOTKEY: Hotkey = Hotkey {
+    modifiers: MOD_ALT,
+    key: b'V' as u32,
+};
 
 impl Default for Config {
     fn default() -> Self {
@@ -784,6 +818,11 @@ impl Default for Config {
             shortcuts_folder: None,
             search: SearchConfig::default(),
             widgets: WidgetsConfig::default(),
+            clipboard: true,
+            show_clipboard: true,
+            clipboard_hotkey: DEFAULT_CLIPBOARD_HOTKEY.describe(),
+            clipboard_max_items: 30,
+            clipboard_auto_paste: true,
         }
     }
 }

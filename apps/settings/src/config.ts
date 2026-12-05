@@ -193,6 +193,11 @@ export interface Config {
   trayIconsMonochrome?: boolean;
   calendar?: boolean;
   calendarWeekStart?: WeekStart;
+  clipboard?: boolean;
+  showClipboard?: boolean;
+  clipboardHotkey?: string;
+  clipboardMaxItems?: number;
+  clipboardAutoPaste?: boolean;
 }
 
 export const ICON_SIZE = { min: 24, max: 96 } as const;

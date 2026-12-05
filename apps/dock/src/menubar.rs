@@ -257,6 +257,7 @@ pub(crate) mod glyph {
     pub const VOLUME: [char; 4] = ['\u{E992}', '\u{E993}', '\u{E994}', '\u{E995}'];
     pub const MUTE: char = '\u{E74F}';
     pub const SEARCH: char = '\u{E721}';
+    pub const CLIPBOARD: char = '\u{E77F}';
     pub const TASK_VIEW: char = '\u{E7C4}';
     pub const WIDGETS: char = '\u{F246}';
     /// The taskbar's "show hidden icons" arrow.
@@ -287,6 +288,7 @@ enum Action {
     Network,
     Sound,
     Search,
+    Clipboard,
     TaskView,
     Widgets,
     HiddenIcons,
@@ -324,6 +326,8 @@ pub struct MenuBarWidgets {
     pub battery_percentage: bool,
     /// Render pinned tray icons in monochrome (`Config::tray_icons_monochrome`).
     pub tray_monochrome: bool,
+    /// Show the Clipboard Manager button (`Config::clipboard`).
+    pub clipboard: bool,
 }
 
 impl Default for MenuBarWidgets {
@@ -340,6 +344,7 @@ impl Default for MenuBarWidgets {
             clock_seconds: false,
             battery_percentage: false,
             tray_monochrome: false,
+            clipboard: false,
         }
     }
 }
@@ -2939,6 +2944,7 @@ impl MenuBar {
                 }
             }
             Some(Action::Search) => crate::search_worker::open(),
+            Some(Action::Clipboard) => {} // Handled by the dock app.
             Some(Action::TaskView) => launcher::open_task_view(),
             Some(Action::Widgets) => launcher::open_widgets(),
             Some(Action::Bluetooth) => launcher::open_bluetooth(),
@@ -2974,9 +2980,19 @@ impl MenuBar {
         self.button_at(Action::Clock, x, y)
     }
 
+    /// The clipboard icon, on screen, if `x`, `y` (window pixels) are on it.
+    pub fn clipboard_button(&self, x: f32, y: f32) -> Option<RECT> {
+        self.button_at(Action::Clipboard, x, y)
+    }
+
     /// Shows the clock pressed while the calendar is open.
     pub fn set_calendar(&mut self, gfx: &Gfx, open: bool) -> Result<()> {
         self.hold(gfx, Action::Clock, open)
+    }
+
+    /// Shows the clipboard icon pressed while the clipboard popup is open.
+    pub fn set_clipboard(&mut self, gfx: &Gfx, open: bool) -> Result<()> {
+        self.hold(gfx, Action::Clipboard, open)
     }
 
     /// The middle of the icon on screen, where its menu springs from.
@@ -3746,6 +3762,9 @@ impl MenuBar {
         }
         if status.buttons.search {
             items.push((symbol(&[(glyph::SEARCH, 1.0)])?, Action::Search));
+        }
+        if look.widgets.clipboard {
+            items.push((symbol(&[(glyph::CLIPBOARD, 1.0)])?, Action::Clipboard));
         }
         if status.bluetooth_on {
             items.push((symbol(&[(glyph::BLUETOOTH, 1.0)])?, Action::Bluetooth));

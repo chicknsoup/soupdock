@@ -4,6 +4,7 @@ pub mod appbar;
 pub mod apps_catalog;
 pub mod autostart;
 pub mod browser_profiles;
+pub mod clipboard;
 pub mod control_lists;
 pub mod controls;
 pub mod dates;

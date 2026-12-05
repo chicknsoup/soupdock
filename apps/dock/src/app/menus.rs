@@ -513,6 +513,7 @@ impl App {
                 items.push(MenuItem::action(CMD_UNGROUP, t.ungroup));
             }
             Role::Start => items.push(MenuItem::action(CMD_OPEN, t.open)),
+            Role::Clipboard => items.push(MenuItem::action(CMD_OPEN, t.open)),
             Role::Window => {
                 items.push(MenuItem::action(CMD_OPEN, t.open));
                 items.push(MenuItem::Separator);
@@ -588,6 +589,10 @@ impl App {
                 None
             }
             CMD_OPEN if role == Role::Start => Some(Outside::OpenStart),
+            CMD_OPEN if role == Role::Clipboard => {
+                self.toggle_clipboard_from_primary_dock()?;
+                None
+            }
             CMD_OPEN if role == Role::Window => {
                 window_of(&id).and_then(|hwnd| self.activating(vec![hwnd]))
             }
@@ -600,6 +605,7 @@ impl App {
                 let saved = hide_fixed_item(&muelle_config::default_path(), role)?;
                 self.config.show_start = saved.show_start;
                 self.config.show_downloads = saved.show_downloads;
+                self.config.show_clipboard = saved.show_clipboard;
                 self.config.show_trash = saved.show_trash;
                 self.refresh()?;
                 None

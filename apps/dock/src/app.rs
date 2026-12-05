@@ -111,7 +111,8 @@ pub use events::{
     menu_bar_sync_pinned_tray, menu_bar_tick, menu_bar_tray_tick, menu_bar_volume_flush,
     menu_bar_volume_popup_timeout, multi_window_view_dismiss, multi_window_view_middle_click,
     multi_window_view_press, multi_window_view_release, multi_window_view_scroll,
-    multi_window_view_tick, on_secondary_dock_input, on_start_menu_message, tray_menu_input,
+    multi_window_view_tick, on_clipboard_popup_message, on_secondary_dock_input,
+    on_start_menu_message, tray_menu_input,
     tray_menu_tick, widget_context_menu, widget_dismiss_overlay, widget_move, widget_press,
     widget_release,
 };
@@ -241,10 +242,12 @@ const WIDGET_TICK_TIMER: usize = 22;
 const _: () = assert!(WIDGET_TICK_TIMER != weather::TIMER);
 const WIDGET_TICK_MS: u32 = 1000;
 const WIDGET_HOTKEY_ID: i32 = 1;
+const CLIPBOARD_HOTKEY_ID: i32 = 2;
 const WIDGET_MEDIA_CHANGED: u32 = WM_APP + 41;
 const WIN_D_PRESSED: u32 = WM_APP + 42;
 const START_MENU_TOGGLE: u32 = WM_APP + 43;
 const START_MENU_CATALOG_READY: u32 = WM_APP + 44;
+const CLIPBOARD_UPDATED: u32 = WM_APP + 45;
 const EDGE_TIMER: usize = 15;
 /// The charger act at most this often, however many times it is plugged.
 const CHARGING_AGAIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -296,6 +299,7 @@ const MERGE_SIDE: f32 = 0.25;
 const GROUP_LABEL_CHARS: usize = 48;
 
 const START_ID: &str = "muelle:start";
+const CLIPBOARD_ID: &str = "muelle:clipboard";
 const WINDOW_ID_PREFIX: &str = "muelle:window:";
 const WINDOW_TITLE_CHARS: usize = 40;
 /// Fraction of a thumbnail slot covered by the app badge (see `scene`).
@@ -403,6 +407,7 @@ pub(crate) enum Role {
     Folder,
     /// The shortcuts folder: a click opens its contents as a menu.
     Shortcuts,
+    Clipboard,
     Trash,
 }
 
@@ -828,6 +833,8 @@ pub(crate) struct App {
     start_menu_catalog_loading: bool,
     secondary_docks: Vec<crate::secondary_dock::SecondaryDock>,
     widgets: Option<crate::widgets::WidgetHost>,
+    clipboard_manager: Option<muelle_shell::clipboard::ClipboardManager>,
+    clipboard_popup: Option<crate::clipboard_popup::ClipboardPopup>,
     win_d_hook: isize,
     win_d_batch: Vec<isize>,
     win_d_restore_order: Vec<isize>,

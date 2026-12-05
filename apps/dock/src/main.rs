@@ -18,6 +18,7 @@ mod appearance;
 mod assets;
 mod bluetooth;
 mod calendar;
+mod clipboard_popup;
 mod control_center;
 mod drop;
 mod edge_watch;

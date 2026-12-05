@@ -736,9 +736,56 @@ export function App() {
                 <Row label={t.showDownloads}>
                   <Toggle label={t.showDownloads} checked={config.showDownloads ?? true} onChange={(showDownloads) => update({ showDownloads })} />
                 </Row>
+                <Row label="Clipboard">
+                  <Toggle label="Clipboard" checked={config.showClipboard ?? true} onChange={(showClipboard) => update({ showClipboard })} />
+                </Row>
                 <Row label={t.showTrash}>
                   <Toggle label={t.showTrash} checked={config.showTrash ?? true} onChange={(showTrash) => update({ showTrash })} />
                 </Row>
+              </Card>
+              <Card title="Clipboard Manager">
+                <Row label="Enable Clipboard Manager" hint="Track copied text, images, and file paths. Open from the Menu Bar, Dock, or hotkey.">
+                  <Toggle
+                    label="Enable Clipboard Manager"
+                    checked={config.clipboard ?? true}
+                    onChange={(clipboard) => update({ clipboard })}
+                  />
+                </Row>
+                <SubRow label="Shortcut" hint="Opens the clipboard popup at the mouse cursor." open={config.clipboard ?? true}>
+                  <Select<string>
+                    label="Clipboard shortcut"
+                    value={config.clipboardHotkey ?? "Alt+V"}
+                    options={[
+                      { value: "Alt+V", label: "Alt+V" },
+                      { value: "Ctrl+Shift+V", label: "Ctrl+Shift+V" },
+                      { value: "Alt+Shift+V", label: "Alt+Shift+V" },
+                      { value: "Ctrl+Alt+V", label: "Ctrl+Alt+V" },
+                      { value: "", label: "Off" },
+                    ]}
+                    onChange={(clipboardHotkey) => update({ clipboardHotkey })}
+                  />
+                </SubRow>
+                <SubRow label="History limit" hint="Unpinned items stay in memory only; pinned items persist across restarts." open={config.clipboard ?? true}>
+                  <Select<string>
+                    label="History limit"
+                    value={String(config.clipboardMaxItems ?? 30)}
+                    options={[
+                      { value: "15", label: "15" },
+                      { value: "30", label: "30" },
+                      { value: "50", label: "50" },
+                      { value: "100", label: "100" },
+                      { value: "200", label: "200" },
+                    ]}
+                    onChange={(value) => update({ clipboardMaxItems: Number(value) })}
+                  />
+                </SubRow>
+                <SubRow label="Auto-paste on select" hint="Send Ctrl+V immediately into the active window when choosing an item." open={config.clipboard ?? true}>
+                  <Toggle
+                    label="Auto-paste on select"
+                    checked={config.clipboardAutoPaste ?? true}
+                    onChange={(clipboardAutoPaste) => update({ clipboardAutoPaste })}
+                  />
+                </SubRow>
               </Card>
               <Card>
                 <Row icon={<SettingIcon name="folder" />} label={t.shortcutsFolder} hint={config.shortcutsFolder ?? t.shortcutsFolderHint}>
@@ -771,9 +818,9 @@ export function App() {
                     hideLabel
                     value={config.genieSpeed}
                     options={[
-                      { value: "normal", label: t.genieSpeedNormal, preview: <SpeedPreview speed="normal" />, detail: `${durationFormat.format(0.5)} s` },
-                      { value: "fast", label: t.genieSpeedFast, preview: <SpeedPreview speed="fast" />, detail: `${durationFormat.format(0.35)} s` },
-                      { value: "faster", label: t.genieSpeedFaster, preview: <SpeedPreview speed="faster" />, detail: `${durationFormat.format(0.25)} s` },
+                      { value: "normal", label: t.genieSpeedNormal, preview: <SpeedPreview speed="normal" />, detail: `${durationFormat.format(1.0)} s` },
+                      { value: "fast", label: t.genieSpeedFast, preview: <SpeedPreview speed="fast" />, detail: `${durationFormat.format(0.7)} s` },
+                      { value: "faster", label: t.genieSpeedFaster, preview: <SpeedPreview speed="faster" />, detail: `${durationFormat.format(0.5)} s` },
                     ]}
                     onChange={(genieSpeed) => update({ genieSpeed })}
                   />
