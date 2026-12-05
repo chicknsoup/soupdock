@@ -349,6 +349,12 @@ impl App {
     pub(super) fn apply_menu_bar_setting(&mut self) {
         let widgets = MenuBarWidgets {
             island_style: self.config.menu_bar_island_style,
+            island_always_visible: self.config.island_always_visible,
+            island_shelf: self.config.island_shelf,
+            island_timer: self.config.island_timer,
+            island_music_visualizer: self.config.island_music_visualizer,
+            island_clipboard_toast: self.config.island_clipboard_toast,
+            island_fullscreen_strip: self.config.island_fullscreen_strip,
             notifications: self.config.menu_bar_notifications,
             system_monitor: self.config.menu_bar_system_monitor,
             circle: self.config.menu_bar_circle,

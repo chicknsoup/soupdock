@@ -28,6 +28,7 @@ mod genie_funnel;
 mod gfx;
 mod group_view;
 mod guard;
+mod island;
 mod mascot;
 mod media;
 mod menu;

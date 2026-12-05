@@ -919,7 +919,14 @@ export function App() {
                 <SubRow
                   label={t.islandStyle}
                   stacked
-                  open={config.menuBar && (config.menuBarMusic || config.aiUsage)}
+                  open={
+                    config.menuBar &&
+                    (config.menuBarMusic ||
+                      config.aiUsage ||
+                      (config.islandAlwaysVisible ?? false) ||
+                      (config.islandShelf ?? true) ||
+                      (config.islandTimer ?? true))
+                  }
                 >
                   <VisualChoices<IslandStyle>
                     label={t.islandStyle}
@@ -930,6 +937,48 @@ export function App() {
                       { value: "bubble", label: t.islandStyleBubble, preview: <IslandPreview style="bubble" wallpaper={wallpaper} /> },
                     ]}
                     onChange={(menuBarIslandStyle) => update({ menuBarIslandStyle })}
+                  />
+                </SubRow>
+                <SubRow label={t.islandAlwaysVisible} hint={t.islandAlwaysVisibleHint} open={config.menuBar}>
+                  <Toggle
+                    label={t.islandAlwaysVisible}
+                    checked={config.islandAlwaysVisible ?? false}
+                    onChange={(islandAlwaysVisible) => update({ islandAlwaysVisible })}
+                  />
+                </SubRow>
+                <SubRow label={t.islandShelf} hint={t.islandShelfHint} open={config.menuBar}>
+                  <Toggle
+                    label={t.islandShelf}
+                    checked={config.islandShelf ?? true}
+                    onChange={(islandShelf) => update({ islandShelf })}
+                  />
+                </SubRow>
+                <SubRow label={t.islandTimer} hint={t.islandTimerHint} open={config.menuBar}>
+                  <Toggle
+                    label={t.islandTimer}
+                    checked={config.islandTimer ?? true}
+                    onChange={(islandTimer) => update({ islandTimer })}
+                  />
+                </SubRow>
+                <SubRow label={t.islandMusicVisualizer} hint={t.islandMusicVisualizerHint} open={config.menuBar && config.menuBarMusic}>
+                  <Toggle
+                    label={t.islandMusicVisualizer}
+                    checked={config.islandMusicVisualizer ?? true}
+                    onChange={(islandMusicVisualizer) => update({ islandMusicVisualizer })}
+                  />
+                </SubRow>
+                <SubRow label={t.islandClipboardToast} hint={t.islandClipboardToastHint} open={config.menuBar && (config.clipboard ?? true)}>
+                  <Toggle
+                    label={t.islandClipboardToast}
+                    checked={config.islandClipboardToast ?? true}
+                    onChange={(islandClipboardToast) => update({ islandClipboardToast })}
+                  />
+                </SubRow>
+                <SubRow label={t.islandFullscreenStrip} hint={t.islandFullscreenStripHint} open={config.menuBar}>
+                  <Toggle
+                    label={t.islandFullscreenStrip}
+                    checked={config.islandFullscreenStrip ?? false}
+                    onChange={(islandFullscreenStrip) => update({ islandFullscreenStrip })}
                   />
                 </SubRow>
                 <SubRow label={t.accessoryBattery} hint={t.accessoryBatteryHint} open={config.menuBar}>

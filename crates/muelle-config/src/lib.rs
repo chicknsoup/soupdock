@@ -153,6 +153,18 @@ pub struct Config {
     pub menu_bar_music: bool,
     /// Visual style and placement of the music and AI usage island in the menu bar.
     pub menu_bar_island_style: IslandStyle,
+    /// Keep the compact island pill visible even when no live activity is active.
+    pub island_always_visible: bool,
+    /// Enable the temporary file shelf tab in the Dynamic Island.
+    pub island_shelf: bool,
+    /// Enable the focus timer / Pomodoro tab in the Dynamic Island.
+    pub island_timer: bool,
+    /// Show the mini equalizer visualizer and artwork tint in the music island.
+    pub island_music_visualizer: bool,
+    /// Show a brief clipboard toast pill in the Dynamic Island on copy.
+    pub island_clipboard_toast: bool,
+    /// Collapse the island into a click-through HUD strip during fullscreen apps.
+    pub island_fullscreen_strip: bool,
     /// A bell at the right end of the menu bar that opens the Windows
     /// notification center (issue #55). Off by default, so the bar looks as
     /// it always did; the clock opens notifications either way unless
@@ -776,6 +788,12 @@ impl Default for Config {
             ai_usage: true,
             menu_bar_music: true,
             menu_bar_island_style: IslandStyle::Notch,
+            island_always_visible: false,
+            island_shelf: true,
+            island_timer: true,
+            island_music_visualizer: true,
+            island_clipboard_toast: true,
+            island_fullscreen_strip: false,
             menu_bar_notifications: false,
             menu_bar_system_monitor: false,
             menu_bar_all_displays: true,

@@ -112,6 +112,18 @@ impl MenuBar {
         let modified = [0x10, 0x11, 0x12, 0x5b, 0x5c]
             .iter()
             .any(|key| unsafe { GetKeyState(*key) } < 0);
+        if !modified && !repeated && (key == 0x25 || key == 0x27) {
+            let delta = if key == 0x27 { 1 } else { -1 };
+            if let Some(current) = self.panel
+                && let Some(next) = self
+                    .look
+                    .as_ref()
+                    .and_then(|look| look.island_availability().adjacent_tab(current, delta))
+            {
+                self.panel = Some(next);
+                return self.refresh(gfx);
+            }
+        }
         if space_action(key, repeated, modified)
             && let Some(track) = self
                 .look

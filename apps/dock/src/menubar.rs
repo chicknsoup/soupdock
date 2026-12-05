@@ -77,14 +77,24 @@ use crate::{
     appearance::{self, Material},
     bluetooth, edge_watch,
     gfx::{Gfx, Ink, LabelBrush},
+    island::{
+        self, BUBBLE_MUSIC_WIDTH, BUBBLE_PROVIDER_WIDTH, BUBBLE_USAGE_PADDING, IDLE_BUBBLE_WIDTH,
+        IDLE_NOTCH_WIDTH, ISLAND_EXPANDED_WIDTH, ISLAND_SINGLE_WIDTH, IslandAction,
+        IslandAvailability, IslandGeometry, IslandHit, IslandTab as Island, Span, TAB_BAR_HEIGHT,
+        VolumeTrack,
+        music::{draw_bubble_player, draw_compact_player, prepare_bubble_music, track_title},
+        toggle_panel,
+        usage::{
+            IslandProvider, draw_bubble_usage, draw_compact_usage, draw_usage_row,
+            island_providers as build_island_providers, usage_row_height,
+        },
+    },
     mascot,
     media::{self, Control as MediaControl, Track},
     menu,
     scene::Theme,
     strings,
-    usage::{
-        self, ActiveProviders, Monitor as UsageMonitor, Provider, ProviderUsage, Snapshot, State,
-    },
+    usage::{self, ActiveProviders, Monitor as UsageMonitor, Provider, Snapshot, State},
 };
 
 // Logical pixels.
@@ -157,13 +167,7 @@ const HIDE_MS: u32 = 130;
 // Recovery only; normal completion comes from the compositor, not this timer.
 const HIDE_FALLBACK_MS: u32 = HIDE_MS + 250;
 const HIDE_ANIMATION_DONE: u32 = WM_APP + 29;
-const ISLAND_SINGLE_WIDTH: f32 = 145.0;
-const ISLAND_EXPANDED_WIDTH: f32 = 440.0;
-const ISLAND_ROW_HEIGHT: f32 = 118.0;
 const BUBBLE_VERTICAL_INSET: f32 = 2.5;
-const BUBBLE_MUSIC_WIDTH: f32 = 164.0;
-const BUBBLE_PROVIDER_WIDTH: f32 = 62.0;
-const BUBBLE_USAGE_PADDING: f32 = 16.0;
 const PANEL_GAP: f32 = 5.0;
 const PANEL_RADIUS: f32 = 18.0;
 const PANEL_SHADOW_MARGIN: f32 = 20.0;
@@ -305,6 +309,18 @@ enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MenuBarWidgets {
     pub island_style: IslandStyle,
+    /// Keep the compact island visible even when nothing is active (`Config::island_always_visible`).
+    pub island_always_visible: bool,
+    /// Enable the temporary file shelf tab (`Config::island_shelf`).
+    pub island_shelf: bool,
+    /// Enable the focus timer tab (`Config::island_timer`).
+    pub island_timer: bool,
+    /// Enable the mini equalizer visualizer & artwork tint (`Config::island_music_visualizer`).
+    pub island_music_visualizer: bool,
+    /// Show clipboard toast pill on copy (`Config::island_clipboard_toast`).
+    pub island_clipboard_toast: bool,
+    /// Collapse into a click-through HUD strip in fullscreen (`Config::island_fullscreen_strip`).
+    pub island_fullscreen_strip: bool,
     /// The notification bell at the right end (`Config::menu_bar_notifications`).
     pub notifications: bool,
     /// CPU, memory and network speed (`Config::menu_bar_system_monitor`).
@@ -334,6 +350,12 @@ impl Default for MenuBarWidgets {
     fn default() -> Self {
         Self {
             island_style: IslandStyle::Notch,
+            island_always_visible: false,
+            island_shelf: true,
+            island_timer: true,
+            island_music_visualizer: true,
+            island_clipboard_toast: true,
+            island_fullscreen_strip: false,
             notifications: false,
             system_monitor: false,
             circle: true,
@@ -518,8 +540,28 @@ impl Look {
             glass: self.glass,
         })
     }
+    fn island_availability(&self) -> IslandAvailability {
+        IslandAvailability {
+            music: self.track.is_some(),
+            usage: self.active_providers.count() > 0,
+            volume: self.status.volume.is_some(),
+            shelf: self.widgets.island_shelf,
+            timer: self.widgets.island_timer,
+            clipboard: self.widgets.clipboard,
+            always_visible: self.widgets.island_always_visible,
+        }
+    }
+
+    fn panel_tab_bar_height(&self) -> f32 {
+        if self.island_availability().show_tab_bar(self.panel) {
+            TAB_BAR_HEIGHT
+        } else {
+            0.0
+        }
+    }
+
     fn panel_content_height(&self) -> f32 {
-        match self.panel {
+        let base = match self.panel {
             Some(Island::Music | Island::Volume) => 180.0,
             Some(Island::Usage) => {
                 74.0 + Provider::ALL
@@ -529,6 +571,11 @@ impl Look {
                     .sum::<f32>()
             }
             None => 0.0,
+        };
+        if base > 0.0 {
+            base + self.panel_tab_bar_height()
+        } else {
+            0.0
         }
     }
 
@@ -543,31 +590,6 @@ impl Look {
         } else {
             natural
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Island {
-    Music,
-    Usage,
-    /// The volume slider under the speaker icon (issue #55): not opened
-    /// from the island, so it has no trigger there.
-    Volume,
-}
-
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Span {
-    left: f32,
-    right: f32,
-}
-
-impl Span {
-    fn width(self) -> f32 {
-        self.right - self.left
-    }
-    fn fraction(self, x: f32) -> Option<f64> {
-        (x.is_finite() && self.width() > 0.0)
-            .then(|| f64::from(((x - self.left) / self.width()).clamp(0.0, 1.0)))
     }
 }
 
@@ -598,30 +620,6 @@ impl SeekGesture {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-struct VolumeTrack {
-    center_x: f32,
-    top: f32,
-    bottom: f32,
-}
-
-#[derive(Clone, Copy)]
-enum IslandAction {
-    Toggle(Island),
-    Media(MediaControl),
-    Volume(VolumeTrack),
-    Seek(Span),
-    Mute,
-    Refresh,
-    ScrollUsage(i8),
-}
-
-#[derive(Clone, Copy)]
-struct IslandHit {
-    bounds: (f32, f32, f32, f32),
-    action: IslandAction,
-}
-
 /// A retained, clipped body. Wheel/arrow input only changes its transform and
 /// arrow opacity; no quota queries or redraws.
 struct UsageViewport {
@@ -631,13 +629,6 @@ struct UsageViewport {
     bounds: (f32, f32, f32, f32),
     up: SpriteVisual,
     down: SpriteVisual,
-}
-
-impl IslandHit {
-    fn at(&self, x: f32, y: f32) -> bool {
-        let (left, top, right, bottom) = self.bounds;
-        x >= left && x < right && y >= top && y < bottom
-    }
 }
 
 struct ExitAnimation {
@@ -1318,7 +1309,7 @@ pub(crate) fn retained_rounded_box(
     clippy::too_many_arguments,
     reason = "Typography and placement are chosen together for panel labels"
 )]
-fn add_panel_text(
+pub(crate) fn add_panel_text(
     gfx: &Gfx,
     layers: &VisualCollection,
     value: &str,
@@ -1348,7 +1339,7 @@ fn add_panel_text(
     clippy::too_many_arguments,
     reason = "Right-aligned panel labels choose typography and placement together"
 )]
-fn add_panel_text_right(
+pub(crate) fn add_panel_text_right(
     gfx: &Gfx,
     layers: &VisualCollection,
     value: &str,
@@ -1372,242 +1363,6 @@ fn add_panel_text_right(
     )?
     .SetOpacity(opacity)?;
     Ok(label)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Each provider row draws its own colors, data and measured rectangle"
-)]
-fn draw_usage_row(
-    gfx: &Gfx,
-    layers: &VisualCollection,
-    provider: Provider,
-    usage: &ProviderUsage,
-    accent: Color,
-    scale: f32,
-    light: bool,
-    island_width: f32,
-    y: f32,
-) -> Result<()> {
-    let c = &gfx.compositor;
-    let px = |logical: f32| (logical * scale).round();
-    let ink = if light { Ink::Dark } else { Ink::Light };
-    let text = strings::text();
-    let left = px(23.0);
-    let width = island_width - px(46.0);
-    let right = left + width;
-    add_rounded_box(
-        c,
-        layers,
-        left + px(12.0),
-        y + px(11.0),
-        px(32.0),
-        px(32.0),
-        px(10.0),
-        rgba(accent.R, accent.G, accent.B, if light { 31 } else { 41 }),
-        None,
-    )?;
-    if let Some(image) = usage::logo(provider) {
-        let icon_size = px(20.0) as u32;
-        let image_brush = gfx.icon_brush(image, icon_size)?;
-        let brush: CompositionBrush =
-            if !matches!(provider, Provider::Claude | Provider::Gemini) && light {
-                let tinted = c.CreateMaskBrush()?;
-                tinted.SetMask(&image_brush)?;
-                tinted.SetSource(&c.CreateColorBrushWithColor(rgba(27, 34, 45, 255))?)?;
-                tinted.cast()?
-            } else {
-                image_brush.cast()?
-            };
-        add_visual(
-            c,
-            layers,
-            &brush,
-            left + px(18.0),
-            y + px(17.0),
-            icon_size as f32,
-            icon_size as f32,
-        )?;
-    }
-    add_panel_text(
-        gfx,
-        layers,
-        provider.name(),
-        left + px(53.0),
-        y + px(10.0),
-        scale,
-        14.0,
-        true,
-        ink,
-        1.0,
-    )?;
-    if let Some(main) = usage.main_window() {
-        add_panel_text(
-            gfx,
-            layers,
-            &main.title(),
-            left + px(53.0),
-            y + px(30.0),
-            scale,
-            11.5,
-            false,
-            ink,
-            0.72,
-        )?;
-        add_panel_text_right(
-            gfx,
-            layers,
-            &format!("{}%", main.used_percent),
-            right - px(14.0),
-            y + px(6.0),
-            scale,
-            20.0,
-            true,
-            ink,
-            1.0,
-        )?;
-        add_panel_text_right(
-            gfx,
-            layers,
-            text.usage_used,
-            right - px(15.0),
-            y + px(31.0),
-            scale,
-            11.0,
-            false,
-            ink,
-            0.7,
-        )?;
-        let track_left = left + px(14.0);
-        let track_width = width - px(28.0);
-        let track_y = y + px(53.0);
-        add_rounded_box(
-            c,
-            layers,
-            track_left,
-            track_y,
-            track_width,
-            px(6.0),
-            px(3.0),
-            if light {
-                rgba(54, 73, 95, 43)
-            } else {
-                rgba(224, 235, 248, 48)
-            },
-            None,
-        )?;
-        let fill = track_width * f32::from(main.used_percent) / 100.0;
-        if fill > 0.0 {
-            add_rounded_box(
-                c,
-                layers,
-                track_left,
-                track_y,
-                fill,
-                px(6.0),
-                px(3.0),
-                accent,
-                None,
-            )?;
-        }
-        if let Some(reset) = main.reset_text() {
-            add_panel_text_right(
-                gfx,
-                layers,
-                &format!("{} {reset}", text.usage_resets),
-                right - px(14.0),
-                y + px(64.0),
-                scale,
-                11.0,
-                false,
-                ink,
-                0.78,
-            )?;
-        }
-        if usage.state == State::Unavailable
-            || usage.age_minutes().is_some_and(|minutes| minutes > 5)
-        {
-            add_panel_text(
-                gfx,
-                layers,
-                text.usage_stale,
-                left + px(14.0),
-                y + px(64.0),
-                scale,
-                11.0,
-                false,
-                ink,
-                0.7,
-            )?;
-        }
-        for (index, secondary) in usage.windows.iter().skip(1).enumerate() {
-            add_visual(
-                c,
-                layers,
-                &c.CreateColorBrushWithColor(if light {
-                    rgba(50, 68, 88, 24)
-                } else {
-                    rgba(228, 236, 247, 29)
-                })?
-                .cast()?,
-                left + px(14.0),
-                y + px(83.0 + index as f32 * 26.0),
-                width - px(28.0),
-                px(1.0),
-            )?;
-            add_panel_text(
-                gfx,
-                layers,
-                &format!("{} · {}%", secondary.title(), secondary.used_percent),
-                left + px(14.0),
-                y + px(87.0 + index as f32 * 26.0),
-                scale,
-                11.5,
-                true,
-                ink,
-                0.94,
-            )?;
-            if let Some(reset) = secondary.reset_text() {
-                add_panel_text_right(
-                    gfx,
-                    layers,
-                    &format!("{} {reset}", text.usage_resets),
-                    right - px(14.0),
-                    y + px(87.0 + index as f32 * 26.0),
-                    scale,
-                    11.5,
-                    false,
-                    ink,
-                    0.76,
-                )?;
-            }
-        }
-    } else {
-        let message = match usage.state {
-            State::Loading => text.usage_loading,
-            State::SignIn if provider == Provider::Claude => text.usage_claude_sign_in,
-            State::SignIn if provider == Provider::Gemini => text.usage_gemini_sign_in,
-            State::SignIn => text.usage_sign_in,
-            State::Ready | State::Unavailable => text.usage_unavailable,
-        };
-        add_panel_text(
-            gfx,
-            layers,
-            message,
-            left + px(53.0),
-            y + px(43.0),
-            scale,
-            12.0,
-            false,
-            ink,
-            0.72,
-        )?;
-    }
-    Ok(())
-}
-
-fn usage_row_height(usage: &ProviderUsage) -> f32 {
-    ISLAND_ROW_HEIGHT + usage.windows.len().saturating_sub(2) as f32 * 26.0
 }
 
 impl MenuBar {
@@ -2868,6 +2623,11 @@ impl MenuBar {
                         unsafe { TrackMouseEvent(&mut track)? };
                     }
                 }
+                IslandAction::SwitchTab(tab) => {
+                    if self.panel != Some(tab) {
+                        self.panel = Some(tab);
+                    }
+                }
                 IslandAction::Refresh => {
                     if let Some(usage) = &mut self.usage {
                         usage.refresh(true);
@@ -2897,7 +2657,11 @@ impl MenuBar {
                 }
             }
             self.refresh(gfx)?;
-            if matches!(action, IslandAction::Toggle(Island::Music)) && self.mirror.is_none() {
+            if matches!(
+                action,
+                IslandAction::Toggle(Island::Music) | IslandAction::SwitchTab(Island::Music)
+            ) && self.mirror.is_none()
+            {
                 self.focus_music();
             }
             return Ok(());
@@ -3991,7 +3755,7 @@ impl MenuBar {
             && look.status.volume.is_some()
         {
             let span = volume_span_under((left + right) / 2.0, width, look.scale);
-            let geometry = IslandGeometry::new(span, height + px(PANEL_GAP), look);
+            let geometry = island_geometry(span, height + px(PANEL_GAP), look);
             let theme = look.popup_theme();
             // What the slider hangs in, so that it moves as one.
             let slider = c.CreateContainerVisual()?;
@@ -4133,7 +3897,7 @@ impl MenuBar {
         let prepared_music = if style == IslandStyle::Bubble
             && let Some(track) = &look.track
         {
-            Some(prepare_bubble_music(gfx, look, track)?)
+            Some(prepare_bubble_music(gfx, look.scale, look.light, track)?)
         } else {
             None
         };
@@ -4160,13 +3924,50 @@ impl MenuBar {
         };
         let [(_, music), (_, usage)] = triggers;
         let (Some(first), Some(last)) = (music.or(usage), usage.or(music)) else {
+            if look.widgets.island_always_visible {
+                let bounds = Span {
+                    left: left_end + px(8.0),
+                    right: match style {
+                        IslandStyle::Notch => right_start - px(8.0),
+                        IslandStyle::Bubble => right_start,
+                    },
+                };
+                let idle_w = px(match style {
+                    IslandStyle::Notch => IDLE_NOTCH_WIDTH,
+                    IslandStyle::Bubble => IDLE_BUBBLE_WIDTH,
+                });
+                if bounds.width() >= idle_w {
+                    let left = match style {
+                        IslandStyle::Notch => (width / 2.0 - idle_w / 2.0)
+                            .clamp(bounds.left, (bounds.right - idle_w).max(bounds.left))
+                            .round(),
+                        IslandStyle::Bubble => (bounds.right - idle_w).max(bounds.left).round(),
+                    };
+                    let idle_span = Span {
+                        left,
+                        right: left + idle_w,
+                    };
+                    self.triggers_span = idle_span;
+                    let geometry = island_geometry(idle_span, 0.0, look);
+                    let (compact, compact_height) = match style {
+                        IslandStyle::Notch => (
+                            island_surface(gfx, look, layers, geometry, bar_height)?,
+                            bar_height,
+                        ),
+                        IslandStyle::Bubble => {
+                            bubble_surface(gfx, look, layers, geometry, bar_height)?
+                        }
+                    };
+                    island::draw_idle_pill(gfx, &compact, geometry, compact_height)?;
+                }
+            }
             return Ok(());
         };
         self.triggers_span = Span {
             left: first.left,
             right: last.right,
         };
-        let geometry = IslandGeometry::new(self.triggers_span, 0.0, look);
+        let geometry = island_geometry(self.triggers_span, 0.0, look);
         let (compact, compact_height, divider_inset) = match style {
             IslandStyle::Notch => (
                 island_surface(gfx, look, layers, geometry, bar_height)?,
@@ -4195,11 +3996,12 @@ impl MenuBar {
             )?;
         }
         let providers = island_providers(look);
+        let expanded_tabs = look.island_availability().expanded_tabs();
         for (kind, span) in triggers {
             let Some(span) = span else {
                 continue;
             };
-            let geometry = IslandGeometry::new(span, 0.0, look);
+            let geometry = island_geometry(span, 0.0, look);
             let segment = c.CreateContainerVisual()?;
             segment.SetSize(Vector2::new(geometry.width, compact_height))?;
             segment.SetOffset(Vector3::new(span.left - self.triggers_span.left, 0.0, 0.0))?;
@@ -4277,17 +4079,39 @@ impl MenuBar {
             } else {
                 None
             };
-            let geometry = IslandGeometry::new(self.panel_span, bar_height + px(PANEL_GAP), look);
+            let geometry = island_geometry(self.panel_span, bar_height + px(PANEL_GAP), look);
             let height = px(look.panel_height());
             let theme = look.popup_theme();
             let content = popup_surface(gfx, theme, layers, geometry, height, px(PANEL_RADIUS))?;
+            let tab_offset = island::draw_tab_bar(
+                gfx,
+                &content,
+                geometry,
+                kind,
+                &expanded_tabs,
+                &mut self.island_hits,
+            )?;
+            let body_geometry = IslandGeometry {
+                top: geometry.top + tab_offset,
+                ..geometry
+            };
+            let body_height = (height - tab_offset).max(0.0);
+            let body_layers = if tab_offset > 0.0 {
+                let container = c.CreateContainerVisual()?;
+                container.SetOffset(Vector3::new(0.0, tab_offset, 0.0))?;
+                container.SetSize(Vector2::new(geometry.width, body_height))?;
+                content.InsertAtTop(&container)?;
+                container.Children()?
+            } else {
+                content
+            };
             match kind {
                 Island::Music => {
                     if let Some(track) = &look.track {
-                        self.draw_player(gfx, &content, geometry, track, cover.as_ref())?;
+                        self.draw_player(gfx, &body_layers, body_geometry, track, cover.as_ref())?;
                     }
                     if let Some(span) = volume_span {
-                        let volume_geometry = IslandGeometry::new(span, geometry.top, look);
+                        let volume_geometry = island_geometry(span, geometry.top, look);
                         let volume_content = popup_surface(
                             gfx,
                             theme,
@@ -4303,9 +4127,14 @@ impl MenuBar {
                         self.panel_span.right = self.panel_span.right.max(span.right);
                     }
                 }
-                Island::Usage => {
-                    self.draw_usage_panel(gfx, &content, geometry, height, look, &providers)?
-                }
+                Island::Usage => self.draw_usage_panel(
+                    gfx,
+                    &body_layers,
+                    body_geometry,
+                    body_height,
+                    look,
+                    &providers,
+                )?,
                 Island::Volume => {}
             }
         }
@@ -4380,7 +4209,8 @@ impl MenuBar {
         }
         let body_top = px(42.0);
         let body_height = (island_height - body_top - px(26.0)).max(0.0);
-        let content_height = px((look.panel_content_height() - 68.0).max(0.0));
+        let content_height =
+            px((look.panel_content_height() - look.panel_tab_bar_height() - 68.0).max(0.0));
         let maximum = ((content_height - body_height) / scale).max(0.0);
         self.usage_scroll = self.usage_scroll.clamp(0.0, maximum);
         let viewport = c.CreateContainerVisual()?;
@@ -5009,6 +4839,29 @@ impl MenuBar {
             (point.x - self.bounds.left) as f32,
             (point.y - self.bounds.top) as f32,
         );
+        if let Some(current) = self.panel
+            && let Some(look) = &self.look
+            && look.island_availability().show_tab_bar(Some(current))
+        {
+            let bar_h = (self.bounds.bottom - self.bounds.top) as f32;
+            let tab_top = bar_h + (PANEL_GAP * look.scale).round();
+            let tab_bottom = tab_top + (TAB_BAR_HEIGHT * look.scale).round();
+            if x >= self.panel_span.left
+                && x < self.panel_span.right
+                && y >= tab_top
+                && y < tab_bottom
+                && let Some(next) = look
+                    .island_availability()
+                    .adjacent_tab(current, if delta < 0 { 1 } else { -1 })
+            {
+                self.panel = Some(next);
+                self.refresh(gfx)?;
+                if next == Island::Music && self.mirror.is_none() {
+                    self.focus_music();
+                }
+                return Ok(true);
+            }
+        }
         if let Some(viewport) = &self.usage_viewport {
             let (left, top, right, bottom) = viewport.bounds;
             if x >= left && x < right && y >= top && y < bottom {
@@ -5319,67 +5172,18 @@ fn same_volume_indicator(old: Option<Volume>, new: Option<Volume>) -> bool {
     old.map(|v| (v.level, v.muted)) == new.map(|v| (v.level, v.muted))
 }
 
-#[derive(Clone, Copy)]
-struct IslandGeometry {
-    left: f32,
-    top: f32,
-    width: f32,
-    scale: f32,
-    light: bool,
-}
-
-impl IslandGeometry {
-    fn new(span: Span, top: f32, look: &Look) -> Self {
-        Self {
-            left: span.left,
-            top,
-            width: span.width(),
-            scale: look.scale,
-            light: look.light,
-        }
-    }
-
-    fn hit(self, x: f32, y: f32, width: f32, height: f32, action: IslandAction) -> IslandHit {
-        let left = self.left + x;
-        let top = self.top + y;
-        IslandHit {
-            bounds: (left, top, left + width, top + height),
-            action,
-        }
-    }
-
-    fn px(self, logical: f32) -> f32 {
-        (logical * self.scale).round()
-    }
-    fn ink(self) -> Ink {
-        if self.light { Ink::Dark } else { Ink::Light }
-    }
-    fn control_fill(self) -> Color {
-        if self.light {
-            rgba(0, 0, 0, 18)
-        } else {
-            rgba(255, 255, 255, 27)
-        }
-    }
-    fn border(self) -> Color {
-        if self.light {
-            rgba(35, 57, 83, 31)
-        } else {
-            rgba(223, 237, 255, 37)
-        }
-    }
-}
-
-fn toggle_panel(open: Option<Island>, clicked: Island) -> Option<Island> {
-    (open != Some(clicked)).then_some(clicked)
+fn island_geometry(span: Span, top: f32, look: &Look) -> IslandGeometry {
+    IslandGeometry::from_parts(span, top, look.scale, look.light)
 }
 
 fn available_panel(open: Option<Island>, music: bool, usage: bool, volume: bool) -> Option<Island> {
-    open.filter(|island| match island {
-        Island::Music => music,
-        Island::Usage => usage,
-        Island::Volume => volume,
-    })
+    IslandAvailability {
+        music,
+        usage,
+        volume,
+        ..Default::default()
+    }
+    .validate_open(open)
 }
 
 fn trigger_layout(
@@ -5503,23 +5307,8 @@ fn bubble_panel_span(anchor: Span, screen_width: f32, desired: f32) -> Span {
     }
 }
 
-type IslandProvider<'a> = (Provider, &'a ProviderUsage, Color);
-
 fn island_providers(look: &Look) -> Vec<IslandProvider<'_>> {
-    Provider::ALL
-        .into_iter()
-        .filter(|provider| look.active_providers.has(*provider))
-        .map(|provider| {
-            let accent = match provider {
-                Provider::Claude => rgba(217, 119, 87, 255),
-                Provider::Codex => rgba(135, 190, 245, 255),
-                Provider::OpenCode => rgba(132, 196, 166, 255),
-                Provider::Gemini => rgba(111, 146, 255, 255),
-                Provider::Zai => rgba(79, 110, 247, 255),
-            };
-            (provider, look.usage.get(provider), accent)
-        })
-        .collect()
+    build_island_providers(look.active_providers, &look.usage)
 }
 
 fn popup_surface(
@@ -5750,351 +5539,6 @@ fn usage_moment(
         })
 }
 
-fn draw_compact_usage(
-    gfx: &Gfx,
-    content: &VisualCollection,
-    geometry: IslandGeometry,
-    bar_height: f32,
-    providers: &[IslandProvider<'_>],
-) -> Result<Vec<(Provider, f32)>> {
-    let c = &gfx.compositor;
-    let px = |v| geometry.px(v);
-    let ink = geometry.ink();
-    let scale = geometry.scale;
-    let inset = px(13.0);
-    let half = (geometry.width - 2.0 * inset) / providers.len().max(1) as f32;
-    if half < px(20.0) {
-        let icon = gfx.glyph_brush(&[('\u{E9D9}', 1.0)], scale, ink)?;
-        add_visual(
-            c,
-            content,
-            &icon.brush.cast()?,
-            (geometry.width - icon.width) / 2.0,
-            (bar_height - icon.height) / 2.0,
-            icon.width,
-            icon.height,
-        )?;
-        let centre = geometry.width / 2.0;
-        return Ok(providers
-            .iter()
-            .map(|(provider, ..)| (*provider, centre))
-            .collect());
-    }
-    let mut anchors = Vec::with_capacity(providers.len());
-    for (index, (provider, usage, accent)) in providers.iter().enumerate() {
-        anchors.push((*provider, inset + (index as f32 + 0.5) * half));
-        // When space is tight the full list is still available in the panel.
-        if half < px(20.0) {
-            break;
-        }
-        let icon_size = px(18.0) as u32;
-        let start = inset
-            + index as f32 * half
-            + if half < px(84.0) {
-                (half - icon_size as f32) / 2.0
-            } else {
-                px(21.0)
-            };
-        if let Some(image) = usage::logo(*provider) {
-            let image_brush = gfx.icon_brush(image, icon_size)?;
-            let brush: CompositionBrush =
-                if !matches!(provider, Provider::Claude | Provider::Gemini) && geometry.light {
-                    let tinted = c.CreateMaskBrush()?;
-                    tinted.SetMask(&image_brush)?;
-                    tinted.SetSource(&c.CreateColorBrushWithColor(rgba(27, 34, 45, 255))?)?;
-                    tinted.cast()?
-                } else {
-                    image_brush.cast()?
-                };
-            add_visual(
-                c,
-                content,
-                &brush,
-                start,
-                (bar_height - icon_size as f32) / 2.0,
-                icon_size as f32,
-                icon_size as f32,
-            )?;
-        }
-        let percent = usage.compact_text();
-        if half > px(106.0) {
-            let font = if usage.main_window().is_some() {
-                14.0
-            } else {
-                12.0
-            };
-            let label = gfx.text_brush_sized(&percent, scale, font, true, ink)?;
-            let reserve = if usage.main_window().is_some() {
-                74.0
-            } else {
-                50.0
-            };
-            if label.width <= half - px(reserve) {
-                add_visual(
-                    c,
-                    content,
-                    &label.brush.cast()?,
-                    start + px(25.0),
-                    (bar_height - label.height) / 2.0,
-                    label.width,
-                    label.height,
-                )?;
-            }
-        }
-        if half >= px(84.0) {
-            let ring = gfx.usage_ring(
-                usage.main_window().map(|window| window.used_percent),
-                scale,
-                *accent,
-            )?;
-            add_visual(
-                c,
-                content,
-                &ring.brush.cast()?,
-                inset + (index + 1) as f32 * half - px(16.0) - ring.width,
-                (bar_height - ring.height) / 2.0,
-                ring.width,
-                ring.height,
-            )?;
-        }
-    }
-    Ok(anchors)
-}
-
-fn draw_bubble_usage(
-    gfx: &Gfx,
-    content: &VisualCollection,
-    geometry: IslandGeometry,
-    pill_height: f32,
-    providers: &[IslandProvider<'_>],
-) -> Result<Vec<(Provider, f32)>> {
-    let c = &gfx.compositor;
-    let px = |v| geometry.px(v);
-    let ink = geometry.ink();
-    let scale = geometry.scale;
-    let inset = px(8.0);
-    let slot = (geometry.width - 2.0 * inset) / providers.len().max(1) as f32;
-    if slot < px(20.0) {
-        let icon = gfx.glyph_brush(&[('\u{E9D9}', 1.0)], scale, ink)?;
-        add_visual(
-            c,
-            content,
-            &icon.brush.cast()?,
-            (geometry.width - icon.width) / 2.0,
-            (pill_height - icon.height) / 2.0,
-            icon.width,
-            icon.height,
-        )?;
-        let centre = geometry.width / 2.0;
-        return Ok(providers
-            .iter()
-            .map(|(provider, ..)| (*provider, centre))
-            .collect());
-    }
-    let icon_size = px(15.0) as u32;
-    let gap = px(4.0);
-    let mut anchors = Vec::with_capacity(providers.len());
-    for (index, (provider, usage, _accent)) in providers.iter().enumerate() {
-        let slot_left = inset + index as f32 * slot;
-        anchors.push((*provider, slot_left + slot / 2.0));
-        let percent = usage.compact_text();
-        let label = if slot >= px(44.0) {
-            let label = gfx.text_brush_sized(&percent, scale, 11.5, true, ink)?;
-            (label.width + icon_size as f32 + gap <= slot).then_some(label)
-        } else {
-            None
-        };
-        let group_width = icon_size as f32 + label.as_ref().map_or(0.0, |text| gap + text.width);
-        let start = slot_left + ((slot - group_width) / 2.0).max(0.0);
-        if let Some(image) = usage::logo(*provider) {
-            let image_brush = gfx.icon_brush(image, icon_size)?;
-            let brush: CompositionBrush =
-                if !matches!(provider, Provider::Claude | Provider::Gemini) && geometry.light {
-                    let tinted = c.CreateMaskBrush()?;
-                    tinted.SetMask(&image_brush)?;
-                    tinted.SetSource(&c.CreateColorBrushWithColor(rgba(27, 34, 45, 255))?)?;
-                    tinted.cast()?
-                } else {
-                    image_brush.cast()?
-                };
-            add_visual(
-                c,
-                content,
-                &brush,
-                start,
-                (pill_height - icon_size as f32) / 2.0,
-                icon_size as f32,
-                icon_size as f32,
-            )?;
-        }
-        if let Some(label) = label {
-            add_visual(
-                c,
-                content,
-                &label.brush.cast()?,
-                start + icon_size as f32 + gap,
-                (pill_height - label.height) / 2.0,
-                label.width,
-                label.height,
-            )?;
-        }
-    }
-    Ok(anchors)
-}
-
-fn track_title(track: &Track) -> &str {
-    if track.title.trim().is_empty() {
-        strings::text().media_title
-    } else {
-        &track.title
-    }
-}
-
-fn draw_compact_player(
-    gfx: &Gfx,
-    layers: &VisualCollection,
-    geometry: IslandGeometry,
-    width: f32,
-    height: f32,
-    track: &Track,
-    cover: Option<&CompositionSurfaceBrush>,
-) -> Result<()> {
-    let c = &gfx.compositor;
-    let px = |v| geometry.px(v);
-    let ink = geometry.ink();
-    let side = px(18.0).min(height).min(width);
-    let x = px(23.0) + side;
-    let show_title = width > x + px(18.0);
-    let note_x = if show_title {
-        px(18.0)
-    } else {
-        (width - side) / 2.0
-    };
-    if let Some(cover) = cover {
-        add_visual(
-            c,
-            layers,
-            &cover.cast()?,
-            note_x,
-            (height - side) / 2.0,
-            side,
-            side,
-        )?
-        .SetOpacity(if track.playing { 1.0 } else { 0.7 })?;
-    }
-    if show_title {
-        let label = gfx.text_brush_fitted(
-            track_title(track),
-            geometry.scale,
-            11.5,
-            true,
-            ink,
-            width - x - px(13.0),
-        )?;
-        add_visual(
-            c,
-            layers,
-            &label.brush.cast()?,
-            x,
-            (height - label.height) / 2.0,
-            label.width,
-            label.height,
-        )?;
-    }
-    Ok(())
-}
-
-struct BubbleMusic {
-    artwork_size: f32,
-    label: LabelBrush,
-    width: f32,
-}
-
-fn prepare_bubble_music(gfx: &Gfx, look: &Look, track: &Track) -> Result<BubbleMusic> {
-    let px = |v: f32| (v * look.scale).round();
-    let ink = if look.light { Ink::Dark } else { Ink::Light };
-    let artwork_size = px(18.0);
-    let left_pad = px(10.0);
-    let gap = px(6.0);
-    let right_pad = px(8.0);
-    let max_text =
-        (px(BUBBLE_MUSIC_WIDTH) - left_pad - artwork_size - gap - right_pad).max(px(18.0));
-    let label = gfx.text_brush_fitted(track_title(track), look.scale, 11.5, true, ink, max_text)?;
-    let width = (left_pad + artwork_size + gap + label.width + right_pad)
-        .min(px(BUBBLE_MUSIC_WIDTH))
-        .ceil();
-    Ok(BubbleMusic {
-        artwork_size,
-        label,
-        width,
-    })
-}
-
-fn draw_bubble_player(
-    gfx: &Gfx,
-    layers: &VisualCollection,
-    geometry: IslandGeometry,
-    height: f32,
-    track: &Track,
-    prepared: &BubbleMusic,
-    cover: Option<&CompositionSurfaceBrush>,
-) -> Result<()> {
-    let width = geometry.width;
-    let c = &gfx.compositor;
-    let px = |v| geometry.px(v);
-    let ink = geometry.ink();
-    let side = prepared.artwork_size.min(height).min(width);
-    let left_pad = px(10.0);
-    let gap = px(6.0);
-    let right_pad = px(8.0);
-    let text_x = left_pad + side + gap;
-    let max_label_width = width - text_x - right_pad;
-    let show_title = max_label_width >= px(18.0);
-    let note_x = if show_title {
-        left_pad
-    } else {
-        (width - side) / 2.0
-    };
-    if let Some(cover) = cover {
-        add_visual(
-            c,
-            layers,
-            &cover.cast()?,
-            note_x,
-            (height - side) / 2.0,
-            side,
-            side,
-        )?
-        .SetOpacity(if track.playing { 1.0 } else { 0.7 })?;
-    }
-    if show_title {
-        let fitted;
-        let label = if prepared.label.width <= max_label_width {
-            &prepared.label
-        } else {
-            fitted = gfx.text_brush_fitted(
-                track_title(track),
-                geometry.scale,
-                11.5,
-                true,
-                ink,
-                max_label_width,
-            )?;
-            &fitted
-        };
-        add_visual(
-            c,
-            layers,
-            &label.brush.cast()?,
-            text_x,
-            (height - label.height) / 2.0,
-            label.width,
-            label.height,
-        )?;
-    }
-    Ok(())
-}
-
 impl Drop for MenuBar {
     fn drop(&mut self) {
         self.keyboard = None;
@@ -6136,6 +5580,7 @@ impl Drop for MenuBar {
 #[cfg(test)]
 mod island_tests {
     use super::*;
+    use crate::{island::ISLAND_ROW_HEIGHT, usage::ProviderUsage};
 
     #[test]
     fn each_bar_keeps_its_own_popup_clicks() {

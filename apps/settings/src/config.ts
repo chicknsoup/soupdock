@@ -143,6 +143,12 @@ export interface Config {
   aiUsage: boolean;
   menuBarMusic: boolean;
   menuBarIslandStyle: IslandStyle;
+  islandAlwaysVisible?: boolean;
+  islandShelf?: boolean;
+  islandTimer?: boolean;
+  islandMusicVisualizer?: boolean;
+  islandClipboardToast?: boolean;
+  islandFullscreenStrip?: boolean;
   /** A bell at the right end of the menu bar that opens the notification center. */
   menuBarNotifications: boolean;
   /** What the clock opens (an app, shortcut or URI); null for the notification center. */
