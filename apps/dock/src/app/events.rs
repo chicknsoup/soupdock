@@ -268,6 +268,28 @@ fn press_menu_bar(app: &mut App, window: isize, x: f32, y: f32) -> Result<Option
         bar.click(&gfx, x, y)?;
         Ok(None)
     })?;
+    let pending_clipboard = app
+        .menubar
+        .as_mut()
+        .and_then(MenuBar::take_pending_clipboard);
+    if let Some(action) = pending_clipboard {
+        match action {
+            crate::menubar::PendingClipboardAction::Paste(id) => {
+                if let Some(mgr) = &app.clipboard_manager {
+                    // MenuBar uses WS_EX_NOACTIVATE, so GetForegroundWindow() is still
+                    // the target application the user was working in.
+                    let target =
+                        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                    if let Err(error) = mgr.paste(id, target, app.config.clipboard_auto_paste) {
+                        eprintln!("muelle: clipboard paste: {error}");
+                    }
+                }
+            }
+            crate::menubar::PendingClipboardAction::OpenFull => {
+                app.toggle_clipboard_at_cursor()?;
+            }
+        }
+    }
     Ok(outside.flatten())
 }
 
@@ -540,6 +562,13 @@ pub fn menu_bar_progress_tick() {
 pub fn menu_bar_visualizer_tick() {
     with_app("visualizador multimedia", |app| match &mut app.menubar {
         Some(bar) => bar.visualizer_tick(),
+        None => Ok(()),
+    });
+}
+
+pub fn menu_bar_clipboard_toast_timeout() {
+    with_app("toast portapapeles", |app| match &mut app.menubar {
+        Some(bar) => bar.clipboard_toast_timeout(&app.gfx),
         None => Ok(()),
     });
 }
@@ -1566,6 +1595,9 @@ impl App {
                 Err(error) => eprintln!("muelle: clipboard: {error}"),
             }
         }
+        if let (Some(bar), Some(mgr)) = (&mut self.menubar, &self.clipboard_manager) {
+            let _ = bar.set_clipboard_entries(&self.gfx, mgr.entries(), false);
+        }
         if let Some(hotkey) = self.config.clipboard_shortcut() {
             // SAFETY: Registers global shortcut on our dock input HWND.
             unsafe {
@@ -1585,8 +1617,14 @@ impl App {
     }
 
     fn on_clipboard_updated(&mut self) -> Result<()> {
-        if let (Some(popup), Some(mgr)) = (&mut self.clipboard_popup, &self.clipboard_manager) {
-            popup.update_entries(&self.gfx, mgr.entries())?;
+        if let Some(mgr) = &self.clipboard_manager {
+            let entries = mgr.entries();
+            if let Some(popup) = &mut self.clipboard_popup {
+                popup.update_entries(&self.gfx, entries.clone())?;
+            }
+            if let Some(bar) = &mut self.menubar {
+                bar.set_clipboard_entries(&self.gfx, entries, true)?;
+            }
         }
         Ok(())
     }

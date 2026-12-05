@@ -1,6 +1,7 @@
 //! Dynamic Island architecture: multi-tab state, compact priority, geometry,
 //! and panel modules (`music`, `usage`, and upcoming `shelf`, `timer`, `clipboard`).
 
+pub mod clipboard;
 pub mod music;
 pub mod shelf;
 pub mod timer;
@@ -34,6 +35,7 @@ pub(crate) enum IslandTab {
     Music,
     Shelf,
     Timer,
+    Clipboard,
     Usage,
     /// The volume slider under the speaker icon (issue #55): not opened
     /// from the island, so it has no trigger or tab there.
@@ -47,6 +49,7 @@ impl IslandTab {
             Self::Music => text.media_title,
             Self::Shelf => "Shelf",
             Self::Timer => "Timer",
+            Self::Clipboard => "Clipboard",
             Self::Usage => text.usage_title,
             Self::Volume => "",
         }
@@ -54,10 +57,11 @@ impl IslandTab {
 
     pub(crate) fn glyph(self) -> char {
         match self {
-            Self::Music => '\u{E8D6}', // Music note
-            Self::Shelf => '\u{E8B7}', // Folder / Shelf
-            Self::Timer => '\u{E916}', // Stopwatch / Focus timer
-            Self::Usage => '\u{E9D9}', // Analytics / AI usage
+            Self::Music => '\u{E8D6}',     // Music note
+            Self::Shelf => '\u{E8B7}',     // Folder / Shelf
+            Self::Timer => '\u{E916}',     // Stopwatch / Focus timer
+            Self::Clipboard => '\u{E77F}', // Clipboard
+            Self::Usage => '\u{E9D9}',     // Analytics / AI usage
             Self::Volume => '\u{E767}',
         }
     }
@@ -113,6 +117,9 @@ impl IslandAvailability {
         if self.timer {
             tabs.push(IslandTab::Timer);
         }
+        if self.clipboard {
+            tabs.push(IslandTab::Clipboard);
+        }
         if self.usage {
             tabs.push(IslandTab::Usage);
         }
@@ -123,7 +130,13 @@ impl IslandAvailability {
     pub(crate) fn show_tab_bar(self, open: Option<IslandTab>) -> bool {
         matches!(
             open,
-            Some(IslandTab::Music | IslandTab::Shelf | IslandTab::Timer | IslandTab::Usage)
+            Some(
+                IslandTab::Music
+                    | IslandTab::Shelf
+                    | IslandTab::Timer
+                    | IslandTab::Clipboard
+                    | IslandTab::Usage
+            )
         ) && self.expanded_tabs().len() > 1
     }
 
@@ -171,6 +184,7 @@ impl IslandAvailability {
             IslandTab::Music => self.music,
             IslandTab::Shelf => self.shelf,
             IslandTab::Timer => self.timer,
+            IslandTab::Clipboard => self.clipboard,
             IslandTab::Usage => self.usage,
             IslandTab::Volume => self.volume,
         })
@@ -228,6 +242,8 @@ pub(crate) enum IslandAction {
     TimerSelectAction(muelle_core::timer::TimerAction),
     TimerPickApp,
     TimerCancelAction,
+    ClipboardPaste(u64),
+    ClipboardOpenFull,
 }
 
 #[derive(Clone, Copy)]

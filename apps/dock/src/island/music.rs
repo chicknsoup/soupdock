@@ -103,6 +103,13 @@ impl VisualizerControls {
     }
 }
 
+fn visualizer_metrics(px: impl Fn(f32) -> f32) -> (f32, f32, f32) {
+    let bar_width = px(2.5).max(2.0);
+    let gap = px(2.0).max(1.5);
+    let total_width = bar_width * 4.0 + gap * 3.0;
+    (bar_width, gap, total_width)
+}
+
 fn build_visualizer_bars(
     gfx: &Gfx,
     layers: &VisualCollection,
@@ -114,8 +121,7 @@ fn build_visualizer_bars(
 ) -> Result<VisualizerControls> {
     let c = &gfx.compositor;
     let px = |v: f32| geometry.px(v);
-    let bar_width = px(2.5).max(2.0);
-    let gap = px(2.0).max(1.5);
+    let (bar_width, gap, _) = visualizer_metrics(px);
     let max_height = px(13.0).min(container_height - px(6.0)).max(px(6.0));
     let min_height = px(3.0).max(2.0);
     let top = ((container_height - max_height) / 2.0).round();
@@ -169,8 +175,13 @@ pub(crate) fn prepare_bubble_music(
     let artwork_size = px(18.0);
     let left_pad = px(10.0);
     let gap = px(6.0);
-    let viz_reserve = if visualizer_enabled { px(22.0) } else { 0.0 };
-    let right_pad = px(8.0) + viz_reserve;
+    let (_, _, viz_width) = visualizer_metrics(px);
+    let viz_reserve = if visualizer_enabled {
+        viz_width + px(10.0)
+    } else {
+        0.0
+    };
+    let right_pad = px(12.0) + viz_reserve;
     let max_text =
         (px(BUBBLE_MUSIC_WIDTH) - left_pad - artwork_size - gap - right_pad).max(px(18.0));
     let label = gfx.text_brush_fitted(track_title(track), scale, 11.5, true, ink, max_text)?;
@@ -200,14 +211,15 @@ pub(crate) fn draw_compact_player(
     let ink = geometry.ink();
     let side = px(18.0).min(height).min(width);
     let x = px(23.0) + side;
-    let show_viz = visualizer_enabled && width >= px(76.0);
-    let viz_width = px(16.0);
+    let show_viz = visualizer_enabled && width >= px(80.0);
+    let (_, _, viz_width) = visualizer_metrics(px);
+    let right_margin = px(22.0);
     let right_pad = if show_viz {
-        px(16.0) + viz_width + px(6.0)
+        right_margin + viz_width + px(8.0)
     } else {
-        px(13.0)
+        px(16.0)
     };
-    let show_title = width > x + px(18.0) + if show_viz { viz_width + px(6.0) } else { 0.0 };
+    let show_title = width > x + px(18.0) + if show_viz { viz_width + px(12.0) } else { 0.0 };
     let note_x = if show_title || show_viz {
         px(18.0)
     } else {
@@ -246,7 +258,7 @@ pub(crate) fn draw_compact_player(
     }
     if show_viz {
         let accent = track_accent_color(track, geometry.light);
-        let viz_x = (width - px(16.0) - viz_width).max(x);
+        let viz_x = (width - right_margin - viz_width).max(x);
         return Ok(Some(build_visualizer_bars(
             gfx,
             layers,
@@ -279,9 +291,10 @@ pub(crate) fn draw_bubble_player(
     let left_pad = px(10.0);
     let gap = px(6.0);
     let show_viz = visualizer_enabled && width >= px(64.0);
-    let viz_width = px(16.0);
+    let (_, _, viz_width) = visualizer_metrics(px);
+    let right_margin = px(12.0);
     let right_pad = if show_viz {
-        px(10.0) + viz_width + px(6.0)
+        right_margin + viz_width + px(6.0)
     } else {
         px(8.0)
     };
@@ -332,7 +345,7 @@ pub(crate) fn draw_bubble_player(
     }
     if show_viz {
         let accent = track_accent_color(track, geometry.light);
-        let viz_x = (width - px(10.0) - viz_width).max(text_x);
+        let viz_x = (width - right_margin - viz_width).max(text_x);
         return Ok(Some(build_visualizer_bars(
             gfx,
             layers,

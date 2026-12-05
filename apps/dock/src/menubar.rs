@@ -87,6 +87,7 @@ use crate::{
         IDLE_NOTCH_WIDTH, ISLAND_EXPANDED_WIDTH, ISLAND_SINGLE_WIDTH, IslandAction,
         IslandAvailability, IslandGeometry, IslandHit, IslandTab as Island, Span, TAB_BAR_HEIGHT,
         VolumeTrack,
+        clipboard::{self, ClipboardToast},
         music::{
             VisualizerControls, draw_bubble_player, draw_compact_player, prepare_bubble_music,
             track_accent_color, track_title,
@@ -134,6 +135,15 @@ const FOLD_TIMER: usize = 9;
 const FOCUS_TIMER: usize = 12;
 /// ~25 Hz tick for the compact WASAPI music visualizer, armed ONLY while playing & visible.
 const VISUALIZER_TIMER: usize = 13;
+/// One-shot 1.8 s timer dismissing the temporary clipboard copy toast pill.
+const CLIPBOARD_TOAST_TIMER: usize = 14;
+const CLIPBOARD_TOAST_MS: u32 = 1800;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingClipboardAction {
+    Paste(u64),
+    OpenFull,
+}
 /// Extra clickable room around an item.
 const HIT_SLOP: f32 = 7.0;
 
@@ -484,6 +494,8 @@ struct Look {
     timer_action_picker: bool,
     timer_secs: u64,
     timer_rev: u64,
+    clipboard_toast_id: Option<u64>,
+    clipboard_rev: u64,
     /// The button whose panel is open: it shows pressed.
     held: Option<Action>,
     /// Windows' own tray flyout is open, opened from the arrow.
@@ -607,6 +619,7 @@ impl Look {
                     timer::TIMER_PANEL_HEIGHT
                 }
             }
+            Some(Island::Clipboard) => clipboard::CLIPBOARD_PANEL_HEIGHT,
             Some(Island::Usage) => {
                 74.0 + Provider::ALL
                     .into_iter()
@@ -957,6 +970,11 @@ pub struct MenuBar {
     timer_action_picker: bool,
     timer_app_target: Option<String>,
     timer_rev: u64,
+    clipboard_entries: Vec<muelle_shell::clipboard::ClipEntry>,
+    clipboard_toast: Option<ClipboardToast>,
+    clipboard_last_id: Option<u64>,
+    clipboard_rev: u64,
+    pending_clipboard: Option<PendingClipboardAction>,
     visual_height: i32,
     triggers_span: Span,
     panel_span: Span,
@@ -1170,6 +1188,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER if w.0 == FOLD_TIMER => app::menu_bar_fold_done(),
         WM_TIMER if w.0 == FOCUS_TIMER => app::menu_bar_focus_timer_tick(),
         WM_TIMER if w.0 == VISUALIZER_TIMER => app::menu_bar_visualizer_tick(),
+        WM_TIMER if w.0 == CLIPBOARD_TOAST_TIMER => app::menu_bar_clipboard_toast_timeout(),
         WM_CAPTURECHANGED => {
             // Avoid reentering the app borrow inside Set/ReleaseCapture.
             unsafe {
@@ -1617,6 +1636,11 @@ impl MenuBar {
             timer_action_picker: false,
             timer_app_target: None,
             timer_rev: 0,
+            clipboard_entries: Vec::new(),
+            clipboard_toast: None,
+            clipboard_last_id: None,
+            clipboard_rev: 0,
+            pending_clipboard: None,
             visual_height: 0,
             triggers_span: Span::default(),
             panel_span: Span::default(),
@@ -2869,6 +2893,14 @@ impl MenuBar {
                     self.timer_rev = self.timer_rev.wrapping_add(1);
                     self.sync_focus_timer();
                 }
+                IslandAction::ClipboardPaste(id) => {
+                    self.pending_clipboard = Some(PendingClipboardAction::Paste(id));
+                    self.panel = None;
+                }
+                IslandAction::ClipboardOpenFull => {
+                    self.pending_clipboard = Some(PendingClipboardAction::OpenFull);
+                    self.panel = None;
+                }
             }
             self.refresh(gfx)?;
             if matches!(
@@ -3190,6 +3222,7 @@ impl MenuBar {
             volume: self.status.volume.is_some(),
             shelf: self.widgets.island_shelf,
             timer: self.widgets.island_timer,
+            clipboard: self.widgets.clipboard,
             ..Default::default()
         }
         .validate_open(self.panel);
@@ -3245,6 +3278,8 @@ impl MenuBar {
             timer_action_picker: self.timer_action_picker,
             timer_secs: self.focus_timer.remaining(Instant::now()).as_secs(),
             timer_rev: self.timer_rev,
+            clipboard_toast_id: self.clipboard_toast.as_ref().map(|t| t.id),
+            clipboard_rev: self.clipboard_rev,
             held: self.held,
             windows_tray: self.windows_tray,
             picture: self.picture.as_ref().map(|(file, _)| file.clone()),
@@ -3354,6 +3389,7 @@ impl MenuBar {
             volume: look.status.volume.is_some(),
             shelf: look.widgets.island_shelf,
             timer: look.widgets.island_timer,
+            clipboard: look.widgets.clipboard,
             ..Default::default()
         }
         .validate_open(self.panel);
@@ -3370,6 +3406,7 @@ impl MenuBar {
             volume: look.status.volume.is_some(),
             shelf: look.widgets.island_shelf,
             timer: look.widgets.island_timer,
+            clipboard: look.widgets.clipboard,
             ..Default::default()
         }
         .validate_open(look.panel);
@@ -3620,7 +3657,13 @@ impl MenuBar {
         let expanded_notch = look.widgets.island_style == IslandStyle::Notch
             && matches!(
                 look.panel,
-                Some(Island::Music | Island::Shelf | Island::Timer | Island::Usage)
+                Some(
+                    Island::Music
+                        | Island::Shelf
+                        | Island::Timer
+                        | Island::Clipboard
+                        | Island::Usage
+                )
             );
         let panel_bottom =
             height + if expanded_notch { 0.0 } else { px(PANEL_GAP) } + px(look.panel_height());
@@ -4179,12 +4222,17 @@ impl MenuBar {
         // the notch itself grows seamlessly from y = 0 (curved top ears + rounded bottom)
         // instead of detaching into a separate floating popup below the bar.
         if style == IslandStyle::Notch
-            && let Some(kind @ (Island::Music | Island::Shelf | Island::Timer | Island::Usage)) =
-                look.panel
+            && let Some(
+                kind @ (Island::Music
+                | Island::Shelf
+                | Island::Timer
+                | Island::Clipboard
+                | Island::Usage),
+            ) = look.panel
         {
             let desired = px(match kind {
                 Island::Shelf => 460.0,
-                Island::Timer => 430.0,
+                Island::Timer | Island::Clipboard => 430.0,
                 Island::Music => 400.0,
                 Island::Usage | Island::Volume => ISLAND_EXPANDED_WIDTH,
             });
@@ -4245,6 +4293,15 @@ impl MenuBar {
                         &mut self.island_hits,
                     )?;
                 }
+                Island::Clipboard => {
+                    clipboard::draw_clipboard_panel(
+                        gfx,
+                        &body_layers,
+                        body_geo,
+                        &self.clipboard_entries,
+                        &mut self.island_hits,
+                    )?;
+                }
                 Island::Music => {
                     if let Some(track) = &look.track {
                         self.draw_player(gfx, &body_layers, body_geo, track, cover.as_ref())?;
@@ -4259,11 +4316,59 @@ impl MenuBar {
             }
             return Ok(());
         }
+        // Priority #2 (Alert/Toast): temporary 1.8s clipboard copy toast pill on collapsed Island.
+        if look.panel.is_none()
+            && look.widgets.island_clipboard_toast
+            && let Some(toast) = &self.clipboard_toast
+        {
+            let bounds = Span {
+                left: left_end + px(8.0),
+                right: match style {
+                    IslandStyle::Notch => right_start - px(8.0),
+                    IslandStyle::Bubble => right_start,
+                },
+            };
+            let toast_w = px(match style {
+                IslandStyle::Notch => 164.0,
+                IslandStyle::Bubble => 142.0,
+            })
+            .min(bounds.width());
+            if toast_w >= px(64.0) {
+                let left = match style {
+                    IslandStyle::Notch => (width / 2.0 - toast_w / 2.0)
+                        .clamp(bounds.left, (bounds.right - toast_w).max(bounds.left))
+                        .round(),
+                    IslandStyle::Bubble => (bounds.right - toast_w).max(bounds.left).round(),
+                };
+                let toast_span = Span {
+                    left,
+                    right: left + toast_w,
+                };
+                self.triggers_span = toast_span;
+                let geo = island_geometry(toast_span, 0.0, look);
+                let (compact, compact_height) = match style {
+                    IslandStyle::Notch => (
+                        island_surface(gfx, look, layers, geo, bar_height)?,
+                        bar_height,
+                    ),
+                    IslandStyle::Bubble => bubble_surface(gfx, look, layers, geo, bar_height)?,
+                };
+                clipboard::draw_compact_toast(gfx, &compact, geo, compact_height, toast)?;
+                self.island_hits.push(IslandHit {
+                    bounds: (toast_span.left, 0.0, toast_span.right, bar_height),
+                    action: IslandAction::Toggle(Island::Clipboard),
+                });
+                return Ok(());
+            }
+        }
         let (Some(first), Some(last)) = (music.or(usage), usage.or(music)) else {
             let need_pill = show_timer_badge
                 || show_shelf_badge
                 || look.widgets.island_always_visible
-                || matches!(look.panel, Some(Island::Shelf | Island::Timer));
+                || matches!(
+                    look.panel,
+                    Some(Island::Shelf | Island::Timer | Island::Clipboard)
+                );
             if need_pill {
                 let bounds = Span {
                     left: left_end + px(8.0),
@@ -4367,6 +4472,16 @@ impl MenuBar {
                         )?;
                     } else if look.panel == Some(Island::Timer) {
                         self.draw_timer_expanded(
+                            gfx,
+                            look,
+                            layers,
+                            width,
+                            bar_height,
+                            pill_span,
+                            &expanded_tabs,
+                        )?;
+                    } else if look.panel == Some(Island::Clipboard) {
+                        self.draw_clipboard_expanded(
                             gfx,
                             look,
                             layers,
@@ -4564,7 +4679,7 @@ impl MenuBar {
                         }
                     }
                 }
-                Island::Shelf | Island::Timer | Island::Volume => {}
+                Island::Shelf | Island::Timer | Island::Clipboard | Island::Volume => {}
                 Island::Usage => {
                     let anchors = match style {
                         IslandStyle::Notch => {
@@ -4583,7 +4698,9 @@ impl MenuBar {
             let (left, right) = match kind {
                 Island::Music => (span.left, divider.unwrap_or(span.right)),
                 Island::Usage => (divider.unwrap_or(span.left), span.right),
-                Island::Shelf | Island::Timer | Island::Volume => (span.left, span.right),
+                Island::Shelf | Island::Timer | Island::Clipboard | Island::Volume => {
+                    (span.left, span.right)
+                }
             };
             self.island_hits.push(IslandHit {
                 bounds: (left, 0.0, right, bar_height),
@@ -4593,7 +4710,7 @@ impl MenuBar {
                 continue;
             }
             let desired = px(match kind {
-                Island::Music | Island::Shelf | Island::Timer => 360.0,
+                Island::Music | Island::Shelf | Island::Timer | Island::Clipboard => 360.0,
                 Island::Usage | Island::Volume => ISLAND_EXPANDED_WIDTH,
             });
             self.panel_span = match style {
@@ -4663,7 +4780,7 @@ impl MenuBar {
                     look,
                     &providers,
                 )?,
-                Island::Shelf | Island::Timer | Island::Volume => {}
+                Island::Shelf | Island::Timer | Island::Clipboard | Island::Volume => {}
             }
         }
         if look.panel == Some(Island::Shelf) {
@@ -4672,8 +4789,70 @@ impl MenuBar {
         } else if look.panel == Some(Island::Timer) {
             let anchor = timer_segment.unwrap_or(self.triggers_span);
             self.draw_timer_expanded(gfx, look, layers, width, bar_height, anchor, &expanded_tabs)?;
+        } else if look.panel == Some(Island::Clipboard) {
+            self.draw_clipboard_expanded(
+                gfx,
+                look,
+                layers,
+                width,
+                bar_height,
+                self.triggers_span,
+                &expanded_tabs,
+            )?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_clipboard_expanded(
+        &mut self,
+        gfx: &Gfx,
+        look: &Look,
+        layers: &VisualCollection,
+        width: f32,
+        bar_height: f32,
+        anchor: Span,
+        expanded_tabs: &[Island],
+    ) -> Result<()> {
+        let px = |logical: f32| (logical * look.scale).round();
+        let desired = px(380.0);
+        self.panel_span = match look.widgets.island_style {
+            IslandStyle::Notch => panel_span(anchor, width, desired),
+            IslandStyle::Bubble => bubble_panel_span(self.triggers_span, width, desired),
+        };
+        let geometry = island_geometry(self.panel_span, bar_height + px(PANEL_GAP), look);
+        let height = px(look.panel_height());
+        let theme = look.popup_theme();
+        let content = popup_surface(gfx, theme, layers, geometry, height, px(PANEL_RADIUS))?;
+        let tab_offset = island::draw_tab_bar(
+            gfx,
+            &content,
+            geometry,
+            Island::Clipboard,
+            expanded_tabs,
+            &mut self.island_hits,
+        )?;
+        let body_geometry = IslandGeometry {
+            top: geometry.top + tab_offset,
+            ..geometry
+        };
+        let body_height = (height - tab_offset).max(0.0);
+        let body_layers = if tab_offset > 0.0 {
+            let container = gfx.compositor.CreateContainerVisual()?;
+            container.SetOffset(Vector3::new(0.0, tab_offset, 0.0))?;
+            container.SetSize(Vector2::new(geometry.width, body_height))?;
+            content.InsertAtTop(&container)?;
+            container.Children()?
+        } else {
+            content
+        };
+        clipboard::draw_clipboard_panel(
+            gfx,
+            &body_layers,
+            body_geometry,
+            &self.clipboard_entries,
+            &mut self.island_hits,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5535,6 +5714,57 @@ impl MenuBar {
             viz.update(peak, true)?;
         }
         Ok(())
+    }
+
+    pub fn set_clipboard_entries(
+        &mut self,
+        gfx: &Gfx,
+        entries: Vec<muelle_shell::clipboard::ClipEntry>,
+        allow_toast: bool,
+    ) -> Result<()> {
+        let newest = entries.first();
+        let newest_id = newest.map(|e| e.id);
+        let is_new = newest_id.is_some() && newest_id != self.clipboard_last_id;
+        self.clipboard_last_id = newest_id;
+        self.clipboard_entries = entries;
+        self.clipboard_rev = self.clipboard_rev.wrapping_add(1);
+
+        if allow_toast
+            && is_new
+            && self.widgets.island_clipboard_toast
+            && self.panel.is_none()
+            && let Some(entry) = self.clipboard_entries.first()
+        {
+            self.clipboard_toast = Some(clipboard::toast_from_entry(entry));
+            // SAFETY: Arms a 1.8s one-shot toast dismissal timer on our own window.
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    CLIPBOARD_TOAST_TIMER,
+                    CLIPBOARD_TOAST_MS,
+                    None,
+                );
+            }
+        }
+        if self.panel == Some(Island::Clipboard) || self.clipboard_toast.is_some() {
+            self.refresh(gfx)?;
+        }
+        Ok(())
+    }
+
+    pub fn clipboard_toast_timeout(&mut self, gfx: &Gfx) -> Result<()> {
+        // SAFETY: Kills our own one-shot toast timer.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), CLIPBOARD_TOAST_TIMER);
+        }
+        if self.clipboard_toast.take().is_some() {
+            self.refresh(gfx)?;
+        }
+        Ok(())
+    }
+
+    pub fn take_pending_clipboard(&mut self) -> Option<PendingClipboardAction> {
+        self.pending_clipboard.take()
     }
 
     fn sync_focus_timer(&mut self) {
@@ -6684,6 +6914,12 @@ impl Drop for MenuBar {
             // SAFETY: Kills our own visualizer timer before destroying the window.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), VISUALIZER_TIMER);
+            }
+        }
+        if self.clipboard_toast.is_some() {
+            // SAFETY: Kills our own clipboard toast timer before destroying the window.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), CLIPBOARD_TOAST_TIMER);
             }
         }
         if self.mirror.is_none() {
