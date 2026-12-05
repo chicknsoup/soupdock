@@ -35,3 +35,7 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+[profile.fast-release.package.windows]
+opt-level = 1
+codegen-units = 1

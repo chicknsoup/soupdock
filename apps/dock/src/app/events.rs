@@ -561,7 +561,13 @@ pub fn menu_bar_progress_tick() {
 
 pub fn menu_bar_visualizer_tick() {
     with_app("visualizador multimedia", |app| match &mut app.menubar {
-        Some(bar) => bar.visualizer_tick(),
+        Some(bar) => {
+            bar.visualizer_tick()?;
+            if let Some(lw) = &app.live_wallpaper {
+                lw.set_audio_peak(bar.audio_peak());
+            }
+            Ok(())
+        }
         None => Ok(()),
     });
 }
@@ -604,7 +610,13 @@ pub fn menu_bar_monitor_tick() {
 
 pub fn menu_bar_media_changed() {
     with_app("reproducción", |app| match &mut app.menubar {
-        Some(bar) => bar.media_changed(&app.gfx),
+        Some(bar) => {
+            bar.media_changed(&app.gfx)?;
+            if let Some(lw) = &app.live_wallpaper {
+                lw.set_music_accent(bar.track_accent());
+            }
+            Ok(())
+        }
         None => Ok(()),
     });
 }
@@ -2117,6 +2129,11 @@ pub(super) unsafe extern "system" fn wndproc(
                 DISPLAYS_CHANGED.store(true, Ordering::Relaxed);
                 with_app("pantalla de la mascota", |app| {
                     app.stop_mascot();
+                    if msg == WM_DISPLAYCHANGE
+                        && let Some(lw) = &app.live_wallpaper
+                    {
+                        lw.on_display_change();
+                    }
                     Ok(())
                 });
             }

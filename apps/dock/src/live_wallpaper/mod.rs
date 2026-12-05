@@ -1,0 +1,512 @@
+//! Live Wallpaper controller (Zero-CPU DirectComposition Video + D3D11 HLSL Shader)
+//! running on a dedicated background thread so rendering never blocks SoupDock's UI.
+
+mod host;
+mod monitor;
+mod shader;
+mod video;
+
+use std::{
+    mem::size_of,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use muelle_config::{LiveWallpaperConfig, LiveWallpaperDisplays, LiveWallpaperMode};
+use windows::Win32::{
+    System::WinRT::{
+        CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+        DispatcherQueueOptions,
+    },
+    UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage},
+};
+
+use self::{
+    host::{DesktopHost, DisplayInfo, HostWindow, enumerate_displays, resolve_desktop_host},
+    monitor::evaluate_pause_states,
+    shader::{D3dDevice, ShaderEngine, ShaderParams, SwapChainSurface},
+    video::VideoEngine,
+};
+
+enum Command {
+    Configure(LiveWallpaperConfig),
+    DisplayChanged,
+    Stop,
+}
+
+/// Lock-free shared telemetry fed from SoupDock's UI thread (WASAPI peak &
+/// currently playing track's album-art accent color).
+struct SharedTelemetry {
+    /// `f32::to_bits` of the latest WASAPI audio peak (`0.0..=1.0`).
+    audio_peak_bits: AtomicU32,
+    /// Packed `0x01RRGGBB` when an accent color is present, `0` when absent.
+    accent_packed: AtomicU32,
+}
+
+impl SharedTelemetry {
+    fn new() -> Self {
+        Self {
+            audio_peak_bits: AtomicU32::new(0.0f32.to_bits()),
+            accent_packed: AtomicU32::new(0),
+        }
+    }
+
+    fn set_audio_peak(&self, peak: f32) {
+        self.audio_peak_bits
+            .store(peak.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn audio_peak(&self) -> f32 {
+        f32::from_bits(self.audio_peak_bits.load(Ordering::Relaxed))
+    }
+
+    fn set_accent(&self, accent: Option<(u8, u8, u8)>) {
+        let packed = match accent {
+            Some((r, g, b)) => {
+                0x0100_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+            }
+            None => 0,
+        };
+        self.accent_packed.store(packed, Ordering::Relaxed);
+    }
+
+    fn accent(&self) -> Option<[f32; 3]> {
+        let packed = self.accent_packed.load(Ordering::Relaxed);
+        if (packed & 0x0100_0000) == 0 {
+            return None;
+        }
+        let r = ((packed >> 16) & 0xFF) as f32 / 255.0;
+        let g = ((packed >> 8) & 0xFF) as f32 / 255.0;
+        let b = (packed & 0xFF) as f32 / 255.0;
+        Some([r, g, b])
+    }
+}
+
+/// Main handle held by SoupDock's `App`.
+pub struct LiveWallpaper {
+    tx: Sender<Command>,
+    telemetry: Arc<SharedTelemetry>,
+    thread: Option<JoinHandle<()>>,
+    config: LiveWallpaperConfig,
+}
+
+impl LiveWallpaper {
+    pub fn new(initial: LiveWallpaperConfig) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let telemetry = Arc::new(SharedTelemetry::new());
+        let worker_telemetry = Arc::clone(&telemetry);
+        let initial_clone = initial.clone();
+
+        let thread = thread::Builder::new()
+            .name("soupdock-live-wallpaper".into())
+            .spawn(move || worker_main(initial_clone, rx, worker_telemetry))
+            .ok();
+
+        Self {
+            tx,
+            telemetry,
+            thread,
+            config: initial,
+        }
+    }
+
+    pub fn apply_config(&mut self, config: LiveWallpaperConfig) {
+        if self.config == config {
+            return;
+        }
+        self.config = config.clone();
+        let _ = self.tx.send(Command::Configure(config));
+    }
+
+    pub fn on_display_change(&self) {
+        let _ = self.tx.send(Command::DisplayChanged);
+    }
+
+    pub fn set_audio_peak(&self, peak: f32) {
+        self.telemetry.set_audio_peak(peak);
+    }
+
+    pub fn set_music_accent(&self, accent: Option<(u8, u8, u8)>) {
+        self.telemetry.set_accent(accent);
+    }
+}
+
+impl Drop for LiveWallpaper {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Command::Stop);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum EngineRuntime {
+    Shader {
+        d3d: D3dDevice,
+        shader: ShaderEngine,
+        surfaces: Vec<(SwapChainSurface, bool)>,
+    },
+    Video {
+        video: VideoEngine,
+        path: String,
+    },
+}
+
+struct ActiveRuntime {
+    desktop_host: DesktopHost,
+    displays: Vec<DisplayInfo>,
+    windows: Vec<HostWindow>,
+    engine: EngineRuntime,
+}
+
+impl ActiveRuntime {
+    fn build(config: &LiveWallpaperConfig) -> anyhow::Result<Self> {
+        let desktop_host = resolve_desktop_host()?;
+        let primary_only = config.displays == LiveWallpaperDisplays::Primary;
+        let displays = enumerate_displays(primary_only);
+
+        let mut windows = Vec::with_capacity(displays.len());
+        for &disp in &displays {
+            windows.push(HostWindow::create(desktop_host, disp)?);
+        }
+
+        let engine = match config.mode {
+            LiveWallpaperMode::Shader => {
+                let d3d = D3dDevice::new()?;
+                let shader = ShaderEngine::new(&d3d.device)?;
+                let mut surfaces = Vec::with_capacity(displays.len());
+                for (win, &disp) in windows.iter().zip(displays.iter()) {
+                    let surface = d3d.create_swapchain(win.hwnd, disp.width(), disp.height())?;
+                    surfaces.push((surface, false));
+                }
+                EngineRuntime::Shader {
+                    d3d,
+                    shader,
+                    surfaces,
+                }
+            }
+            LiveWallpaperMode::Video => {
+                let path = config
+                    .video_path
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("no video path configured"))?;
+                if !Path::new(path).exists() {
+                    anyhow::bail!("video file not found: {path}");
+                }
+                let video =
+                    VideoEngine::new(&windows, &displays, path, config.mute, config.volume)?;
+                EngineRuntime::Video {
+                    video,
+                    path: path.to_owned(),
+                }
+            }
+            LiveWallpaperMode::Off => anyhow::bail!("cannot build runtime when mode is Off"),
+        };
+
+        Ok(Self {
+            desktop_host,
+            displays,
+            windows,
+            engine,
+        })
+    }
+
+    fn enforce_z_order(&self) {
+        for win in &self.windows {
+            win.enforce_z_order(self.desktop_host);
+        }
+    }
+}
+
+fn worker_main(
+    mut config: LiveWallpaperConfig,
+    rx: Receiver<Command>,
+    telemetry: Arc<SharedTelemetry>,
+) {
+    // Initialize STA COM + WinRT DispatcherQueue for DirectComposition (`Compositor`).
+    // SAFETY: Runs once on this dedicated background thread.
+    let _dispatcher = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        })
+        .ok()
+    };
+
+    let mut runtime: Option<ActiveRuntime> = None;
+    let mut needs_rebuild = config.is_active();
+    let mut shader_time: f32 = 0.0;
+    let mut smoothed_audio: f32 = 0.0;
+    let mut last_tick = Instant::now();
+    let mut last_pause_scan = Instant::now() - Duration::from_secs(10);
+    let mut last_z_check = Instant::now();
+
+    loop {
+        let mut should_stop = false;
+
+        if !config.is_active() && runtime.is_none() {
+            match rx.recv() {
+                Ok(cmd) => {
+                    handle_cmd(
+                        cmd,
+                        &mut config,
+                        &mut runtime,
+                        &mut needs_rebuild,
+                        &mut should_stop,
+                    );
+                }
+                Err(_) => break,
+            }
+        } else {
+            loop {
+                match rx.try_recv() {
+                    Ok(cmd) => {
+                        handle_cmd(
+                            cmd,
+                            &mut config,
+                            &mut runtime,
+                            &mut needs_rebuild,
+                            &mut should_stop,
+                        );
+                        if should_stop {
+                            break;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        should_stop = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if should_stop {
+            break;
+        }
+
+        pump_messages();
+
+        if !config.is_active() {
+            runtime = None;
+            needs_rebuild = false;
+            continue;
+        }
+
+        if needs_rebuild {
+            runtime = None;
+            match ActiveRuntime::build(&config) {
+                Ok(rt) => {
+                    runtime = Some(rt);
+                    last_pause_scan = Instant::now() - Duration::from_secs(10);
+                }
+                Err(err) => {
+                    eprintln!("soupdock: live wallpaper init failed: {err:#}");
+                    if wait_or_cmd(
+                        &rx,
+                        Duration::from_millis(500),
+                        &mut config,
+                        &mut runtime,
+                        &mut needs_rebuild,
+                        &mut should_stop,
+                    ) || should_stop
+                    {
+                        if should_stop {
+                            break;
+                        }
+                    }
+                }
+            }
+            needs_rebuild = false;
+        }
+
+        let Some(rt) = runtime.as_mut() else {
+            continue;
+        };
+
+        let now = Instant::now();
+        let dt = (now - last_tick).as_secs_f32().clamp(0.0, 0.1);
+        last_tick = now;
+
+        // Re-evaluate per-monitor pause state (slower in Video mode for ~0% CPU).
+        let pause_interval = match rt.engine {
+            EngineRuntime::Video { .. } => Duration::from_millis(750),
+            EngineRuntime::Shader { .. } => Duration::from_millis(400),
+        };
+        if now.duration_since(last_pause_scan) >= pause_interval {
+            last_pause_scan = now;
+            let states = evaluate_pause_states(&rt.displays, &config);
+            match &mut rt.engine {
+                EngineRuntime::Shader { surfaces, .. } => {
+                    for (idx, (_, paused)) in surfaces.iter_mut().enumerate() {
+                        *paused = states.get(idx).copied().unwrap_or(false);
+                    }
+                }
+                EngineRuntime::Video { video, .. } => {
+                    video.apply_pause_states(&states);
+                }
+            }
+        }
+
+        // Periodically verify Z-order behind SHELLDLL_DefView (read-only unless drifted).
+        if now.duration_since(last_z_check) >= Duration::from_secs(5) {
+            last_z_check = now;
+            rt.enforce_z_order();
+        }
+
+        match &mut rt.engine {
+            EngineRuntime::Video { .. } => {
+                // DirectComposition + GPU Video Decode handles all rendering at ~0% CPU.
+                // Sleep deeply while staying responsive to config/display/stop commands.
+                wait_or_cmd(
+                    &rx,
+                    Duration::from_millis(250),
+                    &mut config,
+                    &mut runtime,
+                    &mut needs_rebuild,
+                    &mut should_stop,
+                );
+                if should_stop {
+                    break;
+                }
+            }
+            EngineRuntime::Shader {
+                d3d,
+                shader,
+                surfaces,
+            } => {
+                let any_active = surfaces.iter().any(|(_, paused)| !*paused);
+                if any_active {
+                    let speed = (config.shader_speed as f32) / 100.0;
+                    shader_time += dt * speed;
+
+                    let target_audio = if config.audio_reactive {
+                        telemetry.audio_peak().powf(0.75)
+                    } else {
+                        0.0
+                    };
+                    let alpha = if target_audio > smoothed_audio {
+                        0.45
+                    } else {
+                        0.14
+                    };
+                    smoothed_audio += (target_audio - smoothed_audio) * alpha;
+
+                    let (accent_rgb, has_accent) = if config.sync_music_accent {
+                        telemetry
+                            .accent()
+                            .map_or(([0.0, 0.0, 0.0], 0.0), |rgb| (rgb, 1.0))
+                    } else {
+                        ([0.0, 0.0, 0.0], 0.0)
+                    };
+
+                    for (surface, paused) in surfaces.iter() {
+                        if *paused {
+                            continue;
+                        }
+                        let params = ShaderParams {
+                            resolution: [surface.width as f32, surface.height as f32],
+                            time: shader_time,
+                            audio_peak: smoothed_audio,
+                            accent_rgb,
+                            has_accent,
+                        };
+                        let _ = shader.render(&d3d.context, surface, config.shader_preset, params);
+                    }
+                }
+
+                let frame_budget = if any_active {
+                    Duration::from_secs_f64(1.0 / f64::from(config.fps_cap.clamp(15, 60)))
+                } else {
+                    Duration::from_millis(200)
+                };
+                let elapsed = Instant::now().saturating_duration_since(now);
+                if let Some(remaining) = frame_budget.checked_sub(elapsed) {
+                    thread::sleep(remaining);
+                }
+            }
+        }
+    }
+
+    drop(runtime);
+}
+
+fn wait_or_cmd(
+    rx: &Receiver<Command>,
+    timeout: Duration,
+    config: &mut LiveWallpaperConfig,
+    runtime: &mut Option<ActiveRuntime>,
+    needs_rebuild: &mut bool,
+    should_stop: &mut bool,
+) -> bool {
+    match rx.recv_timeout(timeout) {
+        Ok(cmd) => {
+            handle_cmd(cmd, config, runtime, needs_rebuild, should_stop);
+            true
+        }
+        Err(RecvTimeoutError::Timeout) => false,
+        Err(RecvTimeoutError::Disconnected) => {
+            *should_stop = true;
+            true
+        }
+    }
+}
+
+fn handle_cmd(
+    cmd: Command,
+    config: &mut LiveWallpaperConfig,
+    runtime: &mut Option<ActiveRuntime>,
+    needs_rebuild: &mut bool,
+    should_stop: &mut bool,
+) {
+    match cmd {
+        Command::Stop => *should_stop = true,
+        Command::DisplayChanged => {
+            if config.is_active() {
+                let primary_only = config.displays == LiveWallpaperDisplays::Primary;
+                let current = enumerate_displays(primary_only);
+                let unchanged = runtime.as_ref().is_some_and(|rt| rt.displays == current);
+                if !unchanged {
+                    *needs_rebuild = true;
+                }
+            }
+        }
+        Command::Configure(next) => {
+            let mode_changed = config.mode != next.mode;
+            let displays_changed = config.displays != next.displays;
+            let was_active = config.is_active();
+            *config = next;
+            if !config.is_active() {
+                *runtime = None;
+                *needs_rebuild = false;
+            } else if !was_active || mode_changed || displays_changed || runtime.is_none() {
+                *needs_rebuild = true;
+            } else if let Some(rt) = runtime.as_mut() {
+                if let EngineRuntime::Video { video, path } = &mut rt.engine {
+                    if config.video_path.as_deref() != Some(path.as_str()) {
+                        *needs_rebuild = true;
+                    } else {
+                        video.set_audio(config.mute, config.volume);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pump_messages() {
+    let mut msg = MSG::default();
+    // SAFETY: Standard non-blocking thread message pump.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

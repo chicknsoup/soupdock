@@ -13,10 +13,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod controls;
+mod live_wallpaper;
 mod look;
 mod search;
 mod widgets;
 pub use controls::*;
+pub use live_wallpaper::*;
 pub use look::*;
 pub use search::*;
 pub use widgets::*;
@@ -275,6 +277,8 @@ pub struct Config {
     pub search: SearchConfig,
     /// Desktop widgets and their overlay shortcut.
     pub widgets: WidgetsConfig,
+    /// Dynamic live wallpaper (Video + HLSL Shader) behind desktop icons.
+    pub live_wallpaper: LiveWallpaperConfig,
     /// Native clipboard history manager (Menu Bar icon, Dock icon, and global hotkey).
     pub clipboard: bool,
     /// Show the Clipboard Manager icon in the right section of the dock.
@@ -685,6 +689,7 @@ impl Config {
             .filter(|file| !file.is_empty());
         self.search = self.search.sanitized();
         self.widgets = self.widgets.sanitized();
+        self.live_wallpaper = self.live_wallpaper.sanitized();
         self.clipboard_max_items = self.clipboard_max_items.clamp(5, 200);
         let trimmed_clip = self.clipboard_hotkey.trim();
         if !trimmed_clip.is_empty() {
@@ -843,6 +848,7 @@ impl Default for Config {
             shortcuts_folder: None,
             search: SearchConfig::default(),
             widgets: WidgetsConfig::default(),
+            live_wallpaper: LiveWallpaperConfig::default(),
             clipboard: true,
             show_clipboard: true,
             clipboard_hotkey: DEFAULT_CLIPBOARD_HOTKEY.describe(),

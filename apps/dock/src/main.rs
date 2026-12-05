@@ -29,6 +29,7 @@ mod gfx;
 mod group_view;
 mod guard;
 mod island;
+mod live_wallpaper;
 mod mascot;
 mod media;
 mod menu;

@@ -237,6 +237,9 @@ impl App {
         {
             eprintln!("muelle: widgets: {error:#}");
         }
+        if let Some(lw) = &mut self.live_wallpaper {
+            lw.apply_config(self.config.live_wallpaper.clone());
+        }
         self.sync_tray_host();
         self.update_menu_bar_app()?;
         self.calm_windows();

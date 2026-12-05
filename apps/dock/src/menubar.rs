@@ -5716,6 +5716,17 @@ impl MenuBar {
         Ok(())
     }
 
+    pub fn audio_peak(&self) -> f32 {
+        self.audio.as_ref().map_or(0.0, AudioWatch::peak_level)
+    }
+
+    pub fn track_accent(&self) -> Option<(u8, u8, u8)> {
+        self.look
+            .as_ref()
+            .and_then(|look| look.track.as_ref())
+            .and_then(|track| track.accent)
+    }
+
     pub fn set_clipboard_entries(
         &mut self,
         gfx: &Gfx,

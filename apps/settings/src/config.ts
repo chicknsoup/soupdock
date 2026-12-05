@@ -44,6 +44,25 @@ export interface WidgetsConfig {
   items: WidgetItem[];
 }
 
+export type LiveWallpaperMode = "off" | "video" | "shader";
+export type ShaderPreset = "aurora" | "mesh-gradient" | "audio-waves" | "starfield";
+export type LiveWallpaperDisplays = "all" | "primary";
+export interface LiveWallpaperConfig {
+  mode: LiveWallpaperMode;
+  videoPath: string | null;
+  shaderPreset: ShaderPreset;
+  shaderSpeed: number;
+  audioReactive: boolean;
+  syncMusicAccent: boolean;
+  fpsCap: number;
+  mute: boolean;
+  volume: number;
+  pauseOnFullscreen: boolean;
+  pauseOnMaximized: boolean;
+  pauseOnBattery: boolean;
+  displays: LiveWallpaperDisplays;
+}
+
 /** Mirrors `muelle_config::SearchConfig`. */
 export interface SearchConfig {
   enabled: boolean;
@@ -186,6 +205,7 @@ export interface Config {
   shortcutsFolder: string | null;
   search: SearchConfig;
   widgets?: WidgetsConfig;
+  liveWallpaper?: LiveWallpaperConfig;
   menuBarCircle?: boolean;
   menuBarCircleMenu?: boolean;
   menuBarIcon?: MenuBarIcon;
@@ -236,6 +256,8 @@ export const pickFolder = (current: string | null) =>
 /** An app or shortcut for the clock to open, or null if the user cancels. */
 export const pickClockTarget = (current: string | null, apps: string, all: string) =>
   invoke<string | null>("pick_clock_target", { current, apps, all });
+export const pickLiveWallpaperVideo = (current: string | null, videos: string) =>
+  invoke<string | null>("pick_live_wallpaper_video", { current, videos });
 /** The kept copy of the picture chosen; null if the user cancels. */
 export const pickMenuIcon = (current: string | null, images: string) =>
   invoke<string | null>("pick_menu_icon", { current, images });

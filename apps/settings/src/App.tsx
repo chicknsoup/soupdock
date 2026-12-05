@@ -54,6 +54,7 @@ import { SearchSection } from "./SearchSection";
 import { DEFAULT_WIDGETS, WidgetsSection } from "./WidgetsSection";
 import { UpdateBanner } from "./UpdateBanner";
 import { WallpaperGallery } from "./WallpaperGallery";
+import { LiveWallpaperCard } from "./LiveWallpaperCard";
 import { WeatherSettings } from "./WeatherSettings";
 import { type Texts, LANGUAGE_OPTIONS, resolveLanguage, textsFor } from "./i18n";
 
@@ -470,6 +471,10 @@ export function App() {
                   />
                 </SubRow>
               </Card>
+              <LiveWallpaperCard
+                value={config.liveWallpaper}
+                onChange={(liveWallpaper) => update({ liveWallpaper })}
+              />
               <WallpaperGallery texts={t} onApplied={setWallpaper} />
             </>
           ) : section === "dock" ? (

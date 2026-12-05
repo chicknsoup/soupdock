@@ -289,6 +289,7 @@ pub fn run() -> Result<()> {
             start_menu_catalog_loading: false,
             secondary_docks: Vec::new(),
             widgets: None,
+            live_wallpaper: None,
             clipboard_manager: None,
             clipboard_popup: None,
             win_d_hook: 0,
@@ -373,6 +374,9 @@ pub fn run() -> Result<()> {
             }
             Err(error) => eprintln!("muelle: widgets: {error:#}"),
         }
+        app.live_wallpaper = Some(crate::live_wallpaper::LiveWallpaper::new(
+            app.config.live_wallpaper.clone(),
+        ));
         app.sync_win_d_hook();
         app.sync_title_bar_hook();
         app.sync_clipboard_service();

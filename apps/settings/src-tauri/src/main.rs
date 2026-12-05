@@ -124,6 +124,23 @@ async fn pick_clock_target(
 }
 
 #[tauri::command]
+async fn pick_live_wallpaper_video(
+    window: tauri::WebviewWindow,
+    current: Option<String>,
+    videos: String,
+) -> Result<Option<String>, String> {
+    let owner = window
+        .hwnd()
+        .map(|hwnd| hwnd.0 as isize)
+        .unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        muelle_shell::folder::pick_video(owner, current.as_deref(), &videos)
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn get_autostart() -> Result<bool, String> {
     let dock = dock_exe().map_err(|error| error.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -420,6 +437,7 @@ fn main() {
             open_animation_settings,
             pick_folder,
             pick_clock_target,
+            pick_live_wallpaper_video,
             pick_menu_icon,
             menu_icon_preview,
             check_update,

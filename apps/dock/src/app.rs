@@ -834,6 +834,7 @@ pub(crate) struct App {
     start_menu_catalog_loading: bool,
     secondary_docks: Vec<crate::secondary_dock::SecondaryDock>,
     widgets: Option<crate::widgets::WidgetHost>,
+    live_wallpaper: Option<crate::live_wallpaper::LiveWallpaper>,
     clipboard_manager: Option<muelle_shell::clipboard::ClipboardManager>,
     clipboard_popup: Option<crate::clipboard_popup::ClipboardPopup>,
     win_d_hook: isize,
