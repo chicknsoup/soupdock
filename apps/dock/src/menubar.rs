@@ -89,7 +89,7 @@ use crate::{
         VolumeTrack,
         music::{draw_bubble_player, draw_compact_player, prepare_bubble_music, track_title},
         shelf::{self, FileShelf},
-        toggle_panel,
+        timer, toggle_panel,
         usage::{
             IslandProvider, draw_bubble_usage, draw_compact_usage, draw_usage_row,
             island_providers as build_island_providers, usage_row_height,
@@ -127,6 +127,8 @@ const TRAY_TIMER: usize = 8;
 const TRAY_CHECK_MS: u32 = 150;
 /// The end of the volume slider's fold back into the speaker.
 const FOLD_TIMER: usize = 9;
+/// 1 Hz tick for the Dynamic Island Focus Timer, armed ONLY while running.
+const FOCUS_TIMER: usize = 12;
 /// Extra clickable room around an item.
 const HIT_SLOP: f32 = 7.0;
 
@@ -183,6 +185,17 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const APPBAR_CALLBACK: u32 = WM_APP + 20;
 /// Deferred re-reservation posted from `APPBAR_CALLBACK` to avoid re-entrancy.
 const APPBAR_RE_RESERVE: u32 = WM_APP + 36;
+/// Posted when the user chooses an app for the Focus Timer's `Open App` action.
+const TIMER_APP_PICKED: u32 = WM_APP + 37;
+
+static PICKED_TIMER_APP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn take_picked_timer_app() -> Option<String> {
+    PICKED_TIMER_APP
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
 /// Posted by the network watch; audio uses its own coalesced notification.
 const STATUS_CHANGED: u32 = WM_APP + 21;
 /// Posted by the bar to itself to update from the message loop.
@@ -462,6 +475,10 @@ struct Look {
     shelf_page: usize,
     shelf_drag_active: bool,
     shelf_rev: u64,
+    timer_active: bool,
+    timer_action_picker: bool,
+    timer_secs: u64,
+    timer_rev: u64,
     /// The button whose panel is open: it shows pressed.
     held: Option<Action>,
     /// Windows' own tray flyout is open, opened from the arrow.
@@ -577,6 +594,13 @@ impl Look {
             Some(Island::Music | Island::Volume) => 180.0,
             Some(Island::Shelf) => {
                 shelf::shelf_panel_height(self.shelf_count, self.shelf_drag_active)
+            }
+            Some(Island::Timer) => {
+                if self.timer_action_picker {
+                    timer::TIMER_PICKER_HEIGHT
+                } else {
+                    timer::TIMER_PANEL_HEIGHT
+                }
             }
             Some(Island::Usage) => {
                 74.0 + Provider::ALL
@@ -921,6 +945,11 @@ pub struct MenuBar {
     shelf_drag_active: bool,
     shelf_drag_opened: bool,
     shelf_drag_press: Option<(f32, f32, Vec<String>)>,
+    focus_timer: muelle_core::timer::FocusTimer,
+    focus_timer_armed: bool,
+    timer_action_picker: bool,
+    timer_app_target: Option<String>,
+    timer_rev: u64,
     visual_height: i32,
     triggers_span: Span,
     panel_span: Span,
@@ -1132,6 +1161,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER if w.0 == TRAY_TIMER => app::menu_bar_tray_tick(),
         WM_TIMER if w.0 == PINNED_TRAY_TIMER => app::menu_bar_sync_pinned_tray(),
         WM_TIMER if w.0 == FOLD_TIMER => app::menu_bar_fold_done(),
+        WM_TIMER if w.0 == FOCUS_TIMER => app::menu_bar_focus_timer_tick(),
         WM_CAPTURECHANGED => {
             // Avoid reentering the app borrow inside Set/ReleaseCapture.
             unsafe {
@@ -1169,6 +1199,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
         }
         APPBAR_RE_RESERVE => app::menu_bar_appbar_pos_changed(),
+        TIMER_APP_PICKED => app::menu_bar_timer_app_picked(),
         WM_SETCURSOR => {
             // SAFETY: Keep the standard arrow throughout the bar and popups.
             if let Ok(arrow) = unsafe { LoadCursorW(None, IDC_ARROW) } {
@@ -1571,6 +1602,11 @@ impl MenuBar {
             shelf_drag_active: false,
             shelf_drag_opened: false,
             shelf_drag_press: None,
+            focus_timer: muelle_core::timer::FocusTimer::new(),
+            focus_timer_armed: false,
+            timer_action_picker: false,
+            timer_app_target: None,
+            timer_rev: 0,
             visual_height: 0,
             triggers_span: Span::default(),
             panel_span: Span::default(),
@@ -2763,6 +2799,65 @@ impl MenuBar {
                     }
                 }
                 IslandAction::ShelfDragItem(_) | IslandAction::ShelfDragAll => return Ok(()),
+                IslandAction::TimerStartPause => {
+                    self.focus_timer.start_or_pause(Instant::now());
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                    self.sync_focus_timer();
+                }
+                IslandAction::TimerReset => {
+                    self.focus_timer.reset();
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                    self.sync_focus_timer();
+                }
+                IslandAction::TimerPreset(minutes) => {
+                    self.focus_timer.set_preset(minutes);
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                    self.sync_focus_timer();
+                }
+                IslandAction::TimerAddMinutes(minutes) => {
+                    self.focus_timer.add_minutes(minutes, Instant::now());
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                    self.sync_focus_timer();
+                }
+                IslandAction::TimerSnooze(minutes) => {
+                    self.focus_timer.snooze(minutes, Instant::now());
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                    self.sync_focus_timer();
+                }
+                IslandAction::TimerDone => {
+                    self.focus_timer.acknowledge_finished();
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                    self.sync_focus_timer();
+                }
+                IslandAction::TimerToggleMode => {
+                    self.focus_timer.toggle_mode();
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                    self.sync_focus_timer();
+                }
+                IslandAction::TimerToggleActionPicker => {
+                    self.timer_action_picker = !self.timer_action_picker;
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                }
+                IslandAction::TimerSelectAction(action) => {
+                    self.focus_timer.on_finish = action;
+                    self.timer_action_picker = false;
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                    if action == muelle_core::timer::TimerAction::OpenApp
+                        && self.timer_app_target.is_none()
+                    {
+                        self.spawn_timer_app_picker();
+                    }
+                }
+                IslandAction::TimerPickApp => {
+                    self.focus_timer.on_finish = muelle_core::timer::TimerAction::OpenApp;
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                    self.spawn_timer_app_picker();
+                }
+                IslandAction::TimerCancelAction => {
+                    self.focus_timer.cancel_pending_action();
+                    self.timer_rev = self.timer_rev.wrapping_add(1);
+                    self.sync_focus_timer();
+                }
             }
             self.refresh(gfx)?;
             if matches!(
@@ -3083,6 +3178,7 @@ impl MenuBar {
             usage: active_providers.any(),
             volume: self.status.volume.is_some(),
             shelf: self.widgets.island_shelf,
+            timer: self.widgets.island_timer,
             ..Default::default()
         }
         .validate_open(self.panel);
@@ -3134,6 +3230,10 @@ impl MenuBar {
             shelf_page: self.shelf_page,
             shelf_drag_active: self.shelf_drag_active,
             shelf_rev: self.shelf_rev,
+            timer_active: self.focus_timer.is_active(),
+            timer_action_picker: self.timer_action_picker,
+            timer_secs: self.focus_timer.remaining(Instant::now()).as_secs(),
+            timer_rev: self.timer_rev,
             held: self.held,
             windows_tray: self.windows_tray,
             picture: self.picture.as_ref().map(|(file, _)| file.clone()),
@@ -3242,6 +3342,7 @@ impl MenuBar {
             usage: look.usage_enabled,
             volume: look.status.volume.is_some(),
             shelf: look.widgets.island_shelf,
+            timer: look.widgets.island_timer,
             ..Default::default()
         }
         .validate_open(self.panel);
@@ -3257,6 +3358,7 @@ impl MenuBar {
             usage: look.usage_enabled,
             volume: look.status.volume.is_some(),
             shelf: look.widgets.island_shelf,
+            timer: look.widgets.island_timer,
             ..Default::default()
         }
         .validate_open(look.panel);
@@ -3507,7 +3609,7 @@ impl MenuBar {
         let expanded_notch = look.widgets.island_style == IslandStyle::Notch
             && matches!(
                 look.panel,
-                Some(Island::Music | Island::Shelf | Island::Usage)
+                Some(Island::Music | Island::Shelf | Island::Timer | Island::Usage)
             );
         let panel_bottom =
             height + if expanded_notch { 0.0 } else { px(PANEL_GAP) } + px(look.panel_height());
@@ -4052,16 +4154,19 @@ impl MenuBar {
         let [(_, music), (_, usage)] = triggers;
         let show_shelf_badge =
             look.widgets.island_shelf && (look.shelf_count > 0 || look.shelf_drag_active);
+        let show_timer_badge = look.widgets.island_timer && look.timer_active;
         let expanded_tabs = look.island_availability().expanded_tabs();
 
         // Unified NotchPixel-style expansion: when `IslandStyle::Notch` is expanded,
         // the notch itself grows seamlessly from y = 0 (curved top ears + rounded bottom)
         // instead of detaching into a separate floating popup below the bar.
         if style == IslandStyle::Notch
-            && let Some(kind @ (Island::Music | Island::Shelf | Island::Usage)) = look.panel
+            && let Some(kind @ (Island::Music | Island::Shelf | Island::Timer | Island::Usage)) =
+                look.panel
         {
             let desired = px(match kind {
                 Island::Shelf => 460.0,
+                Island::Timer => 430.0,
                 Island::Music => 400.0,
                 Island::Usage | Island::Volume => ISLAND_EXPANDED_WIDTH,
             });
@@ -4110,6 +4215,18 @@ impl MenuBar {
                         &mut self.island_hits,
                     )?;
                 }
+                Island::Timer => {
+                    timer::draw_timer_panel(
+                        gfx,
+                        &body_layers,
+                        body_geo,
+                        &self.focus_timer,
+                        look.timer_action_picker,
+                        self.timer_app_target.as_deref(),
+                        Instant::now(),
+                        &mut self.island_hits,
+                    )?;
+                }
                 Island::Music => {
                     if let Some(track) = &look.track {
                         self.draw_player(gfx, &body_layers, body_geo, track, cover.as_ref())?;
@@ -4125,9 +4242,10 @@ impl MenuBar {
             return Ok(());
         }
         let (Some(first), Some(last)) = (music.or(usage), usage.or(music)) else {
-            let need_pill = show_shelf_badge
+            let need_pill = show_timer_badge
+                || show_shelf_badge
                 || look.widgets.island_always_visible
-                || look.panel == Some(Island::Shelf);
+                || matches!(look.panel, Some(Island::Shelf | Island::Timer));
             if need_pill {
                 let bounds = Span {
                     left: left_end + px(8.0),
@@ -4137,9 +4255,17 @@ impl MenuBar {
                     },
                 };
                 let pill_w = px(match style {
-                    IslandStyle::Notch => IDLE_NOTCH_WIDTH,
+                    IslandStyle::Notch => {
+                        if show_timer_badge {
+                            112.0
+                        } else {
+                            IDLE_NOTCH_WIDTH
+                        }
+                    }
                     IslandStyle::Bubble => {
-                        if show_shelf_badge {
+                        if show_timer_badge {
+                            76.0
+                        } else if show_shelf_badge {
                             58.0
                         } else {
                             IDLE_BUBBLE_WIDTH
@@ -4168,7 +4294,21 @@ impl MenuBar {
                             bubble_surface(gfx, look, layers, geometry, bar_height)?
                         }
                     };
-                    if show_shelf_badge {
+                    if show_timer_badge {
+                        timer::draw_compact_timer(
+                            gfx,
+                            &compact,
+                            geometry,
+                            compact_height,
+                            0.0,
+                            &self.focus_timer,
+                            Instant::now(),
+                        )?;
+                        self.island_hits.push(IslandHit {
+                            bounds: (pill_span.left, 0.0, pill_span.right, bar_height),
+                            action: IslandAction::Toggle(Island::Timer),
+                        });
+                    } else if show_shelf_badge {
                         shelf::draw_compact_shelf(
                             gfx,
                             &compact,
@@ -4177,17 +4317,38 @@ impl MenuBar {
                             look.shelf_count,
                             look.shelf_drag_active,
                         )?;
-                    } else {
-                        island::draw_idle_pill(gfx, &compact, geometry, compact_height)?;
-                    }
-                    if look.widgets.island_shelf {
                         self.island_hits.push(IslandHit {
                             bounds: (pill_span.left, 0.0, pill_span.right, bar_height),
                             action: IslandAction::Toggle(Island::Shelf),
                         });
+                    } else {
+                        island::draw_idle_pill(gfx, &compact, geometry, compact_height)?;
+                        let fallback_tab = if look.widgets.island_shelf {
+                            Some(Island::Shelf)
+                        } else if look.widgets.island_timer {
+                            Some(Island::Timer)
+                        } else {
+                            None
+                        };
+                        if let Some(tab) = fallback_tab {
+                            self.island_hits.push(IslandHit {
+                                bounds: (pill_span.left, 0.0, pill_span.right, bar_height),
+                                action: IslandAction::Toggle(tab),
+                            });
+                        }
                     }
                     if look.panel == Some(Island::Shelf) {
                         self.draw_shelf_expanded(
+                            gfx,
+                            look,
+                            layers,
+                            width,
+                            bar_height,
+                            pill_span,
+                            &expanded_tabs,
+                        )?;
+                    } else if look.panel == Some(Island::Timer) {
+                        self.draw_timer_expanded(
                             gfx,
                             look,
                             layers,
@@ -4201,18 +4362,41 @@ impl MenuBar {
             }
             return Ok(());
         };
+        let right_limit = match style {
+            IslandStyle::Notch => right_start - px(8.0),
+            IslandStyle::Bubble => right_start,
+        };
+        let mut cursor_right = last.right;
+        let timer_segment = if show_timer_badge {
+            let seg_w = px(if style == IslandStyle::Notch && !show_shelf_badge {
+                92.0
+            } else {
+                78.0
+            });
+            let gap = px(6.0);
+            if cursor_right + gap + seg_w <= right_limit {
+                let seg = Span {
+                    left: cursor_right + gap,
+                    right: cursor_right + gap + seg_w,
+                };
+                cursor_right = seg.right;
+                Some(seg)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let shelf_segment = if show_shelf_badge {
             let seg_w = px(54.0);
             let gap = px(6.0);
-            let right_limit = match style {
-                IslandStyle::Notch => right_start - px(8.0),
-                IslandStyle::Bubble => right_start,
-            };
-            if last.right + gap + seg_w <= right_limit {
-                Some(Span {
-                    left: last.right + gap,
-                    right: last.right + gap + seg_w,
-                })
+            if cursor_right + gap + seg_w <= right_limit {
+                let seg = Span {
+                    left: cursor_right + gap,
+                    right: cursor_right + gap + seg_w,
+                };
+                cursor_right = seg.right;
+                Some(seg)
             } else {
                 None
             }
@@ -4221,7 +4405,7 @@ impl MenuBar {
         };
         self.triggers_span = Span {
             left: first.left,
-            right: shelf_segment.map_or(last.right, |s| s.right),
+            right: cursor_right,
         };
         let geometry = island_geometry(self.triggers_span, 0.0, look);
         let (compact, compact_height, divider_inset) = match style {
@@ -4251,8 +4435,45 @@ impl MenuBar {
                 (compact_height - 2.0 * divider_inset).max(1.0),
             )?;
         }
-        if let Some(seg) = shelf_segment {
+        if let Some(seg) = timer_segment {
             let sep_x = ((last.right + seg.left) / 2.0).round();
+            add_visual(
+                c,
+                &compact,
+                &c.CreateColorBrushWithColor(geometry.border())?.cast()?,
+                sep_x - self.triggers_span.left,
+                divider_inset,
+                px(1.0).max(1.0),
+                (compact_height - 2.0 * divider_inset).max(1.0),
+            )?;
+            let seg_geo = island_geometry(seg, 0.0, look);
+            let seg_vis = c.CreateContainerVisual()?;
+            seg_vis.SetSize(Vector2::new(seg_geo.width, compact_height))?;
+            seg_vis.SetOffset(Vector3::new(seg.left - self.triggers_span.left, 0.0, 0.0))?;
+            let seg_content = seg_vis.Children()?;
+            compact.InsertAtTop(&seg_vis)?;
+            let right_inset = if style == IslandStyle::Notch && shelf_segment.is_none() {
+                px(14.0)
+            } else {
+                0.0
+            };
+            timer::draw_compact_timer(
+                gfx,
+                &seg_content,
+                seg_geo,
+                compact_height,
+                right_inset,
+                &self.focus_timer,
+                Instant::now(),
+            )?;
+            self.island_hits.push(IslandHit {
+                bounds: (sep_x, 0.0, seg.right, bar_height),
+                action: IslandAction::Toggle(Island::Timer),
+            });
+        }
+        if let Some(seg) = shelf_segment {
+            let prev_right = timer_segment.map_or(last.right, |t| t.right);
+            let sep_x = ((prev_right + seg.left) / 2.0).round();
             add_visual(
                 c,
                 &compact,
@@ -4321,7 +4542,7 @@ impl MenuBar {
                         }
                     }
                 }
-                Island::Shelf | Island::Volume => {}
+                Island::Shelf | Island::Timer | Island::Volume => {}
                 Island::Usage => {
                     let anchors = match style {
                         IslandStyle::Notch => {
@@ -4340,7 +4561,7 @@ impl MenuBar {
             let (left, right) = match kind {
                 Island::Music => (span.left, divider.unwrap_or(span.right)),
                 Island::Usage => (divider.unwrap_or(span.left), span.right),
-                Island::Shelf | Island::Volume => (span.left, span.right),
+                Island::Shelf | Island::Timer | Island::Volume => (span.left, span.right),
             };
             self.island_hits.push(IslandHit {
                 bounds: (left, 0.0, right, bar_height),
@@ -4350,7 +4571,7 @@ impl MenuBar {
                 continue;
             }
             let desired = px(match kind {
-                Island::Music | Island::Shelf => 360.0,
+                Island::Music | Island::Shelf | Island::Timer => 360.0,
                 Island::Usage | Island::Volume => ISLAND_EXPANDED_WIDTH,
             });
             self.panel_span = match style {
@@ -4420,14 +4641,72 @@ impl MenuBar {
                     look,
                     &providers,
                 )?,
-                Island::Shelf | Island::Volume => {}
+                Island::Shelf | Island::Timer | Island::Volume => {}
             }
         }
         if look.panel == Some(Island::Shelf) {
             let anchor = shelf_segment.unwrap_or(self.triggers_span);
             self.draw_shelf_expanded(gfx, look, layers, width, bar_height, anchor, &expanded_tabs)?;
+        } else if look.panel == Some(Island::Timer) {
+            let anchor = timer_segment.unwrap_or(self.triggers_span);
+            self.draw_timer_expanded(gfx, look, layers, width, bar_height, anchor, &expanded_tabs)?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_timer_expanded(
+        &mut self,
+        gfx: &Gfx,
+        look: &Look,
+        layers: &VisualCollection,
+        width: f32,
+        bar_height: f32,
+        anchor: Span,
+        expanded_tabs: &[Island],
+    ) -> Result<()> {
+        let px = |logical: f32| (logical * look.scale).round();
+        let desired = px(380.0);
+        self.panel_span = match look.widgets.island_style {
+            IslandStyle::Notch => panel_span(anchor, width, desired),
+            IslandStyle::Bubble => bubble_panel_span(self.triggers_span, width, desired),
+        };
+        let geometry = island_geometry(self.panel_span, bar_height + px(PANEL_GAP), look);
+        let height = px(look.panel_height());
+        let theme = look.popup_theme();
+        let content = popup_surface(gfx, theme, layers, geometry, height, px(PANEL_RADIUS))?;
+        let tab_offset = island::draw_tab_bar(
+            gfx,
+            &content,
+            geometry,
+            Island::Timer,
+            expanded_tabs,
+            &mut self.island_hits,
+        )?;
+        let body_geometry = IslandGeometry {
+            top: geometry.top + tab_offset,
+            ..geometry
+        };
+        let body_height = (height - tab_offset).max(0.0);
+        let body_layers = if tab_offset > 0.0 {
+            let container = gfx.compositor.CreateContainerVisual()?;
+            container.SetOffset(Vector3::new(0.0, tab_offset, 0.0))?;
+            container.SetSize(Vector2::new(geometry.width, body_height))?;
+            content.InsertAtTop(&container)?;
+            container.Children()?
+        } else {
+            content
+        };
+        timer::draw_timer_panel(
+            gfx,
+            &body_layers,
+            body_geometry,
+            &self.focus_timer,
+            look.timer_action_picker,
+            self.timer_app_target.as_deref(),
+            Instant::now(),
+            &mut self.island_hits,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5165,6 +5444,124 @@ impl MenuBar {
         self.panel == Some(Island::Music) && self.visible && (!self.auto_hide || self.revealed)
     }
 
+    fn sync_focus_timer(&mut self) {
+        let running = self.focus_timer.is_running();
+        if running != self.focus_timer_armed {
+            // SAFETY: Arms/kills a 1 Hz timer on our own live window only while counting down.
+            unsafe {
+                self.focus_timer_armed = if running {
+                    SetTimer(Some(self.hwnd), FOCUS_TIMER, 1000, None) != 0
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), FOCUS_TIMER);
+                    false
+                };
+            }
+        }
+    }
+
+    pub fn set_timer_app_target(&mut self, target: Option<&str>) {
+        self.timer_app_target = target.map(str::to_owned);
+    }
+
+    pub fn apply_picked_timer_app(&mut self, gfx: &Gfx, path: String) -> Result<()> {
+        self.timer_app_target = Some(path);
+        self.focus_timer.on_finish = muelle_core::timer::TimerAction::OpenApp;
+        self.timer_action_picker = false;
+        self.timer_rev = self.timer_rev.wrapping_add(1);
+        self.refresh(gfx)
+    }
+
+    fn spawn_timer_app_picker(&self) {
+        let hwnd = self.hwnd.0 as isize;
+        let current = self.timer_app_target.clone();
+        let _ = std::thread::Builder::new()
+            .name("timer-app-picker".into())
+            .spawn(move || {
+                if let Some(chosen) =
+                    muelle_shell::folder::pick_file(0, current.as_deref(), "Apps", "All files")
+                {
+                    if let Ok(mut slot) = PICKED_TIMER_APP.lock() {
+                        *slot = Some(chosen);
+                    }
+                    // SAFETY: Posts a notification to the live MenuBar window.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd as *mut _)),
+                            TIMER_APP_PICKED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+    }
+
+    pub fn focus_timer_tick(&mut self, gfx: &Gfx) -> Result<()> {
+        use muelle_core::timer::{TimerAction, TimerEvent};
+        let event = self.focus_timer.tick(Instant::now());
+        self.sync_focus_timer();
+        self.timer_rev = self.timer_rev.wrapping_add(1);
+        match event {
+            TimerEvent::None => {}
+            TimerEvent::GraceStarted(_) => {
+                // Auto-expand with prominent Cancel button without stealing focus.
+                self.panel = Some(Island::Timer);
+                self.last_tab = Some(Island::Timer);
+                muelle_shell::session::beep();
+            }
+            TimerEvent::Execute(action) => {
+                self.panel = Some(Island::Timer);
+                self.last_tab = Some(Island::Timer);
+                let center_x = (self.bounds.left + self.bounds.right) / 2;
+                self.cue = Some((mascot::Act::Fresh, center_x));
+                match action {
+                    TimerAction::Notify => {}
+                    TimerAction::Beep => muelle_shell::session::beep(),
+                    TimerAction::PauseMedia => {
+                        if let Some(media) = &self.media
+                            && let Some(track) =
+                                self.look.as_ref().and_then(|look| look.track.as_ref())
+                            && track.playing
+                        {
+                            media.send(track, MediaControl::PlayPause);
+                        }
+                    }
+                    TimerAction::MuteAudio => {
+                        if let Some(audio) = &mut self.audio
+                            && self.status.volume.is_some_and(|v| !v.muted)
+                        {
+                            let _ = audio.toggle_mute();
+                        }
+                    }
+                    TimerAction::LockScreen => {
+                        let _ = muelle_shell::session::lock();
+                    }
+                    TimerAction::OpenApp => {
+                        if let Some(target) = &self.timer_app_target {
+                            let _ = launcher::open(target);
+                        }
+                    }
+                    TimerAction::Sleep => {
+                        let _ = muelle_shell::session::sleep();
+                    }
+                    TimerAction::Hibernate => {
+                        let _ = muelle_shell::session::hibernate();
+                    }
+                    TimerAction::SignOut => {
+                        let _ = muelle_shell::session::sign_out();
+                    }
+                    TimerAction::Restart => {
+                        let _ = muelle_shell::session::restart();
+                    }
+                    TimerAction::ShutDown => {
+                        let _ = muelle_shell::session::shut_down();
+                    }
+                }
+            }
+        }
+        self.refresh(gfx)
+    }
+
     pub fn press_shelf_drag(&mut self, x: f32, y: f32) -> bool {
         self.shelf_drag_press = None;
         let action = self
@@ -5466,6 +5863,13 @@ impl MenuBar {
             && point.y < hit_zones(self.hwnd.0 as isize).panel_bottom
             && x >= self.panel_span.left
             && x < self.panel_span.right;
+        if self.panel == Some(Island::Timer) && in_panel_body {
+            self.focus_timer
+                .adjust_minutes(if delta > 0 { 1 } else { -1 });
+            self.timer_rev = self.timer_rev.wrapping_add(1);
+            self.refresh(gfx)?;
+            return Ok(true);
+        }
         let in_volume_panel = self.panel == Some(Island::Volume) && in_panel_body;
         let in_music_panel = self.panel == Some(Island::Music) && in_panel_body;
         if !in_music_panel && !self.scroll_volume {
@@ -6177,6 +6581,12 @@ impl Drop for MenuBar {
         }
         // Give the reserved strip back before the window goes away.
         self.appbar = None;
+        if self.focus_timer_armed {
+            // SAFETY: Kills our own focus timer before destroying the window.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), FOCUS_TIMER);
+            }
+        }
         if self.mirror.is_none() {
             TICK_PENDING.store(false, Ordering::Relaxed);
             AUDIO_TICK_PENDING.store(false, Ordering::Relaxed);

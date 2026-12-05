@@ -146,6 +146,7 @@ export interface Config {
   islandAlwaysVisible?: boolean;
   islandShelf?: boolean;
   islandTimer?: boolean;
+  islandTimerApp?: string | null;
   islandMusicVisualizer?: boolean;
   islandClipboardToast?: boolean;
   islandFullscreenStrip?: boolean;

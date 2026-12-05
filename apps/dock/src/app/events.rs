@@ -537,6 +537,28 @@ pub fn menu_bar_progress_tick() {
     });
 }
 
+pub fn menu_bar_focus_timer_tick() {
+    with_app("temporizador de enfoque", |app| {
+        if let Some(bar) = &mut app.menubar {
+            bar.focus_timer_tick(&app.gfx)?;
+        }
+        Ok(())
+    });
+}
+
+pub fn menu_bar_timer_app_picked() {
+    with_app("seleccionar app temporizador", |app| {
+        if let Some(path) = crate::menubar::take_picked_timer_app() {
+            app.config.island_timer_app = Some(path.clone());
+            let _ = muelle_config::save(&muelle_config::default_path(), &app.config);
+            if let Some(bar) = &mut app.menubar {
+                bar.apply_picked_timer_app(&app.gfx, path)?;
+            }
+        }
+        Ok(())
+    });
+}
+
 pub fn menu_bar_monitor_tick() {
     with_app("monitor del sistema", |app| match &mut app.menubar {
         Some(bar) => bar.monitor_tick(&app.gfx),

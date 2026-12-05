@@ -159,6 +159,8 @@ pub struct Config {
     pub island_shelf: bool,
     /// Enable the focus timer / Pomodoro tab in the Dynamic Island.
     pub island_timer: bool,
+    /// Optional app, file, or URI to open when the focus timer finishes with `Open App`.
+    pub island_timer_app: Option<String>,
     /// Show the mini equalizer visualizer and artwork tint in the music island.
     pub island_music_visualizer: bool,
     /// Show a brief clipboard toast pill in the Dynamic Island on copy.
@@ -673,6 +675,10 @@ impl Config {
             .menu_bar_clock_target
             .map(|target| target.trim().to_owned())
             .filter(|target| !target.is_empty());
+        self.island_timer_app = self
+            .island_timer_app
+            .map(|target| target.trim().to_owned())
+            .filter(|target| !target.is_empty());
         self.menu_bar_icon_file = self
             .menu_bar_icon_file
             .map(|file| file.trim().to_owned())
@@ -791,6 +797,7 @@ impl Default for Config {
             island_always_visible: false,
             island_shelf: true,
             island_timer: true,
+            island_timer_app: None,
             island_music_visualizer: true,
             island_clipboard_toast: true,
             island_fullscreen_strip: false,

@@ -3,6 +3,7 @@
 
 pub mod music;
 pub mod shelf;
+pub mod timer;
 pub mod usage;
 
 use anyhow::Result;
@@ -32,6 +33,7 @@ pub(crate) const IDLE_BUBBLE_WIDTH: f32 = 44.0;
 pub(crate) enum IslandTab {
     Music,
     Shelf,
+    Timer,
     Usage,
     /// The volume slider under the speaker icon (issue #55): not opened
     /// from the island, so it has no trigger or tab there.
@@ -44,6 +46,7 @@ impl IslandTab {
         match self {
             Self::Music => text.media_title,
             Self::Shelf => "Shelf",
+            Self::Timer => "Timer",
             Self::Usage => text.usage_title,
             Self::Volume => "",
         }
@@ -53,6 +56,7 @@ impl IslandTab {
         match self {
             Self::Music => '\u{E8D6}', // Music note
             Self::Shelf => '\u{E8B7}', // Folder / Shelf
+            Self::Timer => '\u{E916}', // Stopwatch / Focus timer
             Self::Usage => '\u{E9D9}', // Analytics / AI usage
             Self::Volume => '\u{E767}',
         }
@@ -99,12 +103,15 @@ pub(crate) struct IslandAvailability {
 impl IslandAvailability {
     /// Ordered tabs shown in the expanded Island tab bar (excluding standalone `Volume`).
     pub(crate) fn expanded_tabs(self) -> Vec<IslandTab> {
-        let mut tabs = Vec::with_capacity(4);
+        let mut tabs = Vec::with_capacity(5);
         if self.music {
             tabs.push(IslandTab::Music);
         }
         if self.shelf {
             tabs.push(IslandTab::Shelf);
+        }
+        if self.timer {
+            tabs.push(IslandTab::Timer);
         }
         if self.usage {
             tabs.push(IslandTab::Usage);
@@ -116,7 +123,7 @@ impl IslandAvailability {
     pub(crate) fn show_tab_bar(self, open: Option<IslandTab>) -> bool {
         matches!(
             open,
-            Some(IslandTab::Music | IslandTab::Shelf | IslandTab::Usage)
+            Some(IslandTab::Music | IslandTab::Shelf | IslandTab::Timer | IslandTab::Usage)
         ) && self.expanded_tabs().len() > 1
     }
 
@@ -163,6 +170,7 @@ impl IslandAvailability {
         open.filter(|tab| match tab {
             IslandTab::Music => self.music,
             IslandTab::Shelf => self.shelf,
+            IslandTab::Timer => self.timer,
             IslandTab::Usage => self.usage,
             IslandTab::Volume => self.volume,
         })
@@ -209,6 +217,17 @@ pub(crate) enum IslandAction {
     ShelfRemove(usize),
     ShelfClear,
     ShelfPage(i8),
+    TimerStartPause,
+    TimerReset,
+    TimerPreset(u32),
+    TimerAddMinutes(u32),
+    TimerSnooze(u32),
+    TimerDone,
+    TimerToggleMode,
+    TimerToggleActionPicker,
+    TimerSelectAction(muelle_core::timer::TimerAction),
+    TimerPickApp,
+    TimerCancelAction,
 }
 
 #[derive(Clone, Copy)]

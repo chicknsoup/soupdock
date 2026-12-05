@@ -43,6 +43,34 @@ pub fn sleep() -> Result<()> {
     }
 }
 
+/// Hibernates the PC (saves memory to disk and powers off).
+pub fn hibernate() -> Result<()> {
+    allow_shutdown()?;
+    // SAFETY: Scalar arguments only: hibernate = true.
+    if unsafe { SetSuspendState(true, false, false) } {
+        Ok(())
+    } else {
+        Err(Error::from_thread())
+    }
+}
+
+/// Plays a short non-blocking 3-note ascending chime via Win32 `Beep`
+/// (works even when Windows System Sounds are muted or set to "No Sounds").
+pub fn beep() {
+    use windows::Win32::System::Diagnostics::Debug::Beep;
+    let _ = std::thread::Builder::new()
+        .name("timer-beep".into())
+        .spawn(|| {
+            for (freq, ms) in [(880, 140), (1175, 140), (1568, 240)] {
+                // SAFETY: Standard Win32 audio tone generator on a worker thread.
+                unsafe {
+                    let _ = Beep(freq, ms);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+        });
+}
+
 pub fn restart() -> Result<()> {
     allow_shutdown()?;
     exit(EWX_REBOOT)

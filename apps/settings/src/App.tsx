@@ -322,6 +322,11 @@ export function App() {
       .then((target) => target && update({ menuBarClockTarget: target }))
       .catch(() => setFailed(true));
   };
+  const chooseTimerApp = () => {
+    pickClockTarget(config.islandTimerApp ?? null, t.clockTargetApps, t.clockTargetAllFiles)
+      .then((target) => target && update({ islandTimerApp: target }))
+      .catch(() => setFailed(true));
+  };
   const chooseMenuIcon = () => {
     pickMenuIcon(config.menuBarIconFile ?? null, t.menuBarIconImages)
       .then((file) => {
@@ -959,6 +964,22 @@ export function App() {
                     checked={config.islandTimer ?? true}
                     onChange={(islandTimer) => update({ islandTimer })}
                   />
+                </SubRow>
+                <SubRow
+                  label={`${t.islandTimer} · Open App`}
+                  hint={config.islandTimerApp ?? "—"}
+                  open={config.menuBar && (config.islandTimer ?? true)}
+                >
+                  <div className="push-group">
+                    {config.islandTimerApp ? (
+                      <button type="button" className="push" onClick={() => update({ islandTimerApp: null })}>
+                        {t.clockTargetReset}
+                      </button>
+                    ) : null}
+                    <button type="button" className="push" onClick={chooseTimerApp}>
+                      {t.clockTargetChoose}
+                    </button>
+                  </div>
                 </SubRow>
                 <SubRow label={t.islandMusicVisualizer} hint={t.islandMusicVisualizerHint} open={config.menuBar && config.menuBarMusic}>
                   <Toggle
