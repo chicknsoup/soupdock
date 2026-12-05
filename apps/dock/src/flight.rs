@@ -131,6 +131,9 @@ const SWITCH_FADE: Duration = Duration::from_millis(50);
 const SETTLE_MAX: Duration = Duration::from_millis(550);
 /// Abandon a stalled screen copy instead of keeping its overlay and frame loop alive.
 const CAPTURE_TIMEOUT: Duration = Duration::from_millis(750);
+/// Maximum time a click-through `t = 0` overlay stays armed waiting for a
+/// custom title-bar minimize button to actually minimize its window.
+const ARMED_TIMEOUT: Duration = Duration::from_millis(150);
 const FLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 static CAPTURE_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -342,6 +345,12 @@ struct Captured {
 }
 
 enum Phase {
+    /// Static `t = 0` click-through overlay waiting briefly for a custom
+    /// title-bar minimize click to actually hide the window before launching.
+    Armed {
+        started: Instant,
+        drive: CompositionPropertySet,
+    },
     /// The stand-in thumbnail is on screen while a worker copies the screen.
     Standing {
         thumbnail: isize,
@@ -1085,6 +1094,43 @@ impl Flight {
         seconds: f32,
         flush_dwm: bool,
     ) -> Option<Self> {
+        Self::create_captured(gfx, hwnd, raw, frame, slot, placement, seconds, flush_dwm, false)
+    }
+
+    /// Presents the `t = 0` strips without launching yet (`Phase::Armed`), so a
+    /// custom title-bar minimize click has zero flicker and silently cancels if
+    /// the window does not minimize.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors start_captured_image in armed standby mode"
+    )]
+    pub fn arm_captured_image(
+        gfx: &Gfx,
+        hwnd: isize,
+        raw: IconImage,
+        frame: RECT,
+        slot: RECT,
+        placement: Placement,
+        seconds: f32,
+    ) -> Option<Self> {
+        Self::create_captured(gfx, hwnd, raw, frame, slot, placement, seconds, true, true)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared builder for immediate and armed captured flights"
+    )]
+    fn create_captured(
+        gfx: &Gfx,
+        hwnd: isize,
+        raw: IconImage,
+        frame: RECT,
+        slot: RECT,
+        placement: Placement,
+        seconds: f32,
+        flush_dwm: bool,
+        armed: bool,
+    ) -> Option<Self> {
         let Placement {
             screen,
             edge,
@@ -1122,19 +1168,33 @@ impl Flight {
             return None;
         }
         if flush_dwm {
-            // Present the exact t=0 strips on screen before the real window hides.
-            // SAFETY: Synchronizes with the next DWM composition frame.
+            // Two DWM frames ensure DirectComposition has committed and presented
+            // the t=0 strips even on high-refresh displays before the real window hides.
+            // SAFETY: Synchronizes with DWM composition frames.
             unsafe {
+                let _ = DwmFlush();
                 let _ = DwmFlush();
             }
         }
-        if launch(gfx, &root, &genie, &drive, false, seconds).is_err() {
-            // SAFETY: Our own window, destroyed once.
-            unsafe {
-                let _ = DestroyWindow(overlay);
+        let phase = if armed {
+            Phase::Armed {
+                started: Instant::now(),
+                drive,
             }
-            return None;
-        }
+        } else {
+            if launch(gfx, &root, &genie, &drive, false, seconds).is_err() {
+                // SAFETY: Our own window, destroyed once.
+                unsafe {
+                    let _ = DestroyWindow(overlay);
+                }
+                return None;
+            }
+            Phase::Flying {
+                start: Instant::now(),
+                _drive: drive,
+                stand_in: None,
+            }
+        };
         Some(Self {
             hwnd,
             created_at: Instant::now(),
@@ -1149,11 +1209,7 @@ impl Flight {
             source: visible,
             genie,
             aimed: true,
-            phase: Phase::Flying {
-                start: Instant::now(),
-                _drive: drive,
-                stand_in: None,
-            },
+            phase,
             restoring: false,
             restore_pending: false,
             captured: Some((image, visible)),
@@ -1385,6 +1441,14 @@ impl Flight {
             return false;
         }
         match &mut self.phase {
+            Phase::Armed { started, .. } => {
+                // SAFETY: Read-only window iconic state query.
+                let iconic = unsafe { IsIconic(HWND(self.hwnd as *mut _)).as_bool() };
+                if iconic {
+                    return self.launch_armed(gfx, now);
+                }
+                now.saturating_duration_since(*started) < ARMED_TIMEOUT
+            }
             Phase::Standing {
                 thumbnail,
                 frames,
@@ -1598,6 +1662,33 @@ impl Flight {
         self.restoring
     }
 
+    /// Launches an `Armed` minimize flight immediately when the window starts
+    /// minimizing. Returns `true` if this flight was armed and launched.
+    pub fn launch_armed(&mut self, gfx: &Gfx, now: Instant) -> bool {
+        if !matches!(self.phase, Phase::Armed { .. }) {
+            return false;
+        }
+        let prev = std::mem::replace(
+            &mut self.phase,
+            Phase::Settling {
+                started: now,
+                unminimized_at: None,
+                fade_started: None,
+            },
+        );
+        if let Phase::Armed { drive, .. } = prev
+            && launch(gfx, &self.root, &self.genie, &drive, false, self.seconds).is_ok()
+        {
+            self.phase = Phase::Flying {
+                start: now,
+                _drive: drive,
+                stand_in: None,
+            };
+            return true;
+        }
+        false
+    }
+
     /// `true` once a restore flight has landed and is only fading out its overlay.
     #[must_use]
     pub fn is_settling(&self) -> bool {
@@ -1621,6 +1712,9 @@ impl Flight {
     /// The snapshot of a window that has just been minimized, to restore it
     /// with the genie later.
     pub fn take_snapshot_for_restore(&mut self) -> Option<Snapshot> {
+        if matches!(self.phase, Phase::Armed { .. }) {
+            return None;
+        }
         let edge = self.turn.edge;
         self.captured
             .take()

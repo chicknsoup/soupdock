@@ -245,9 +245,16 @@ impl App {
         {
             return Ok(());
         }
-        // If the funnel or title-bar pre-capture is already handling this window,
-        // skip the DWM stand-in path.
-        if !crate::genie_funnel::is_busy(hwnd) && !self.try_start_prepared_flight(hwnd) {
+        // If an armed `t = 0` overlay is already waiting for `hwnd` (custom
+        // title-bar minimize button), launch it right away with zero flicker.
+        let launched_armed = self
+            .flights
+            .iter_mut()
+            .find(|f| f.hwnd == hwnd)
+            .is_some_and(|f| f.launch_armed(&self.gfx, Instant::now()));
+        if launched_armed {
+            self.last_frame = Instant::now();
+        } else if !crate::genie_funnel::is_busy(hwnd) && !self.try_start_prepared_flight(hwnd) {
             // The window has already vanished (its system transition is off):
             // the stand-in goes up before anything else, or the desktop shows.
             self.show_stand_ins(&[hwnd]);
@@ -754,6 +761,10 @@ impl App {
     /// Puts up the genie overlay *before* the real window hides so the desktop
     /// never flashes through and there is zero pixel shift from a DWM stand-in.
     pub(super) fn prepare_minimize(&mut self, windows: &[isize]) {
+        self.prepare_minimize_mode(windows, false);
+    }
+
+    pub(super) fn prepare_minimize_mode(&mut self, windows: &[isize], armed: bool) {
         if self.fullscreen || !self.config.genie || !animations_enabled() || windows.is_empty() {
             return;
         }
@@ -811,26 +822,31 @@ impl App {
                         }
                         return;
                     }
-                } else if let Some(flight) = Flight::start_captured_image(
-                    &self.gfx,
-                    hwnd,
-                    image,
-                    frame,
-                    slot,
-                    FlightPlacement {
+                } else {
+                    let placement = FlightPlacement {
                         screen,
                         edge: self.position(),
                         behind,
-                    },
-                    self.config.genie_speed.seconds(),
-                    true,
-                ) {
-                    self.flights.push(flight);
-                    self.last_frame = Instant::now();
-                    let _ = self.render();
-                    return;
+                    };
+                    let seconds = self.config.genie_speed.seconds();
+                    let flight = if armed {
+                        Flight::arm_captured_image(&self.gfx, hwnd, image, frame, slot, placement, seconds)
+                    } else {
+                        Flight::start_captured_image(
+                            &self.gfx, hwnd, image, frame, slot, placement, seconds, true,
+                        )
+                    };
+                    if let Some(flight) = flight {
+                        self.flights.push(flight);
+                        self.last_frame = Instant::now();
+                        let _ = self.render();
+                        return;
+                    }
                 }
             }
+        }
+        if armed {
+            return;
         }
         // Fallback when the slot is not yet on the dock (e.g. show_minimized).
         self.show_stand_ins(windows);

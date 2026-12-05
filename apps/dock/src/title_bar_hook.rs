@@ -286,25 +286,39 @@ unsafe extern "system" fn low_level_mouse_proc(
             } else {
                 let pressed = PRESSED.try_lock().ok().and_then(|mut g| g.take());
                 if let Some((pressed_hwnd, pressed_kind)) = pressed
-                    && let Some((hwnd, _, kind)) = min_button_under(pt)
+                    && let Some((hwnd, frame, kind)) = min_button_under(pt)
                     && hwnd == pressed_hwnd
-                    && (pressed_kind == MinButton::Reported || kind == MinButton::Reported)
                 {
-                    let dock = DOCK_HWND.load(Ordering::Acquire);
-                    let prepare_msg = PREPARE_MSG.load(Ordering::Acquire);
-                    if dock != 0 && prepare_msg != 0 {
-                        let mut result = 0usize;
-                        // SAFETY: Bounded synchronous notification to our own dock window.
-                        unsafe {
-                            let _ = SendMessageTimeoutW(
-                                HWND(dock as *mut _),
-                                prepare_msg,
-                                WPARAM(hwnd as usize),
-                                LPARAM(0),
-                                SMTO_ABORTIFHUNG | SMTO_NORMAL,
-                                PREPARE_TIMEOUT_MS,
-                                Some(&mut result),
-                            );
+                    let reported =
+                        pressed_kind == MinButton::Reported || kind == MinButton::Reported;
+                    // For custom title bars (`Slot`), arm a click-through `t = 0`
+                    // overlay only when the release is strictly left of Close and
+                    // Maximize (`right - 80px` at 100% DPI).
+                    let slot_arm = if reported {
+                        false
+                    } else {
+                        // SAFETY: Read-only DPI query on the live target window.
+                        let scale =
+                            unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) }.max(96) as f32 / 96.0;
+                        pt.x < frame.right - (80.0 * scale).round() as i32
+                    };
+                    if reported || slot_arm {
+                        let dock = DOCK_HWND.load(Ordering::Acquire);
+                        let prepare_msg = PREPARE_MSG.load(Ordering::Acquire);
+                        if dock != 0 && prepare_msg != 0 {
+                            let mut result = 0usize;
+                            // SAFETY: Bounded synchronous notification to our own dock window.
+                            unsafe {
+                                let _ = SendMessageTimeoutW(
+                                    HWND(dock as *mut _),
+                                    prepare_msg,
+                                    WPARAM(hwnd as usize),
+                                    LPARAM(isize::from(!reported)),
+                                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                                    PREPARE_TIMEOUT_MS,
+                                    Some(&mut result),
+                                );
+                            }
                         }
                     }
                 }

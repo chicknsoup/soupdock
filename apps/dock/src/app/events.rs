@@ -1933,9 +1933,10 @@ pub(super) unsafe extern "system" fn wndproc(
         }),
         _ if PREPARE_MINIMIZE.get() == Some(&msg) => {
             let target = w.0 as isize;
+            let armed = l.0 != 0;
             if target != 0 {
                 with_app("preparar minimizar", |app| {
-                    app.prepare_minimize(&[target]);
+                    app.prepare_minimize_mode(&[target], armed);
                     Ok(())
                 });
             }
