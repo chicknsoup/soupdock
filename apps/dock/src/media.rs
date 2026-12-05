@@ -162,7 +162,87 @@ pub struct Track {
     pub toggle: bool,
     pub next: bool,
     pub artwork: Option<Arc<IconImage>>,
+    pub accent: Option<(u8, u8, u8)>,
     pub timeline: Option<Timeline>,
+}
+
+/// Samples a small grid from a decoded BGRA album cover and picks a readable,
+/// vibrant accent color `(r, g, b)` suitable for dark & light Island surfaces.
+pub fn extract_accent_rgb(image: &IconImage) -> Option<(u8, u8, u8)> {
+    let (w, h) = (image.width as usize, image.height as usize);
+    if w == 0 || h == 0 || image.bgra.len() < w * h * 4 {
+        return None;
+    }
+    let step_x = (w / 10).max(1);
+    let step_y = (h / 10).max(1);
+    let mut sum_r = 0.0_f64;
+    let mut sum_g = 0.0_f64;
+    let mut sum_b = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+    let mut best_score = 0.0_f64;
+    let mut best_rgb = None;
+
+    for y in (0..h).step_by(step_y) {
+        for x in (0..w).step_by(step_x) {
+            let idx = (y * w + x) * 4;
+            let a = image.bgra[idx + 3];
+            if a < 128 {
+                continue;
+            }
+            let alpha = f64::from(a) / 255.0;
+            let b = (f64::from(image.bgra[idx]) / alpha).clamp(0.0, 255.0);
+            let g = (f64::from(image.bgra[idx + 1]) / alpha).clamp(0.0, 255.0);
+            let r = (f64::from(image.bgra[idx + 2]) / alpha).clamp(0.0, 255.0);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let chroma = max_c - min_c;
+            let sat = if max_c > 1.0 { chroma / max_c } else { 0.0 };
+            let luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+            // Filter out near-black, near-white, and muddy gray pixels.
+            if !(0.12..=0.92).contains(&luma) || sat < 0.16 {
+                continue;
+            }
+            let luma_weight = 1.0 - (luma - 0.55).abs() * 1.4;
+            let weight = (sat * sat * luma_weight.max(0.1)).max(0.01);
+            sum_r += r * weight;
+            sum_g += g * weight;
+            sum_b += b * weight;
+            sum_w += weight;
+            if weight > best_score {
+                best_score = weight;
+                best_rgb = Some((r, g, b));
+            }
+        }
+    }
+
+    let (r, g, b) = if sum_w > 0.0 {
+        // Blend weighted average with the most vibrant sample so the result stays punchy.
+        let (ar, ag, ab) = (sum_r / sum_w, sum_g / sum_w, sum_b / sum_w);
+        if let Some((br, bg, bb)) = best_rgb {
+            (
+                ar * 0.55 + br * 0.45,
+                ag * 0.55 + bg * 0.45,
+                ab * 0.55 + bb * 0.45,
+            )
+        } else {
+            (ar, ag, ab)
+        }
+    } else {
+        return None;
+    };
+
+    // Ensure comfortable brightness on dark Island backgrounds.
+    let luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+    let boost = if luma < 0.45 && luma > 0.01 {
+        (0.52 / luma).min(1.6)
+    } else {
+        1.0
+    };
+    Some((
+        (r * boost).clamp(0.0, 255.0).round() as u8,
+        (g * boost).clamp(0.0, 255.0).round() as u8,
+        (b * boost).clamp(0.0, 255.0).round() as u8,
+    ))
 }
 
 impl Track {
@@ -454,6 +534,7 @@ struct Current {
     title: String,
     artist: String,
     artwork: Option<Arc<IconImage>>,
+    accent: Option<(u8, u8, u8)>,
     last_timeline: Option<Timeline>,
 }
 
@@ -481,6 +562,7 @@ impl Current {
             title: String::new(),
             artist: String::new(),
             artwork: None,
+            accent: None,
             last_timeline: None,
         }
     }
@@ -491,6 +573,7 @@ impl Current {
         let prev_title = std::mem::take(&mut self.title);
         let prev_artist = std::mem::take(&mut self.artist);
         self.artwork = None;
+        self.accent = None;
         if let Some(properties) = self
             .session
             .TryGetMediaPropertiesAsync()
@@ -506,6 +589,7 @@ impl Current {
                 .map(|value| value.to_string_lossy())
                 .unwrap_or_default();
             self.artwork = properties.Thumbnail().ok().and_then(read_artwork);
+            self.accent = self.artwork.as_deref().and_then(extract_accent_rgb);
         }
         let changed = self.title != prev_title || self.artist != prev_artist;
         if changed {
@@ -594,6 +678,7 @@ impl Current {
             title: self.title.clone(),
             artist: self.artist.clone(),
             artwork: self.artwork.clone(),
+            accent: self.accent,
             playing,
             timeline,
             previous: controls.IsPreviousEnabled().unwrap_or(false),

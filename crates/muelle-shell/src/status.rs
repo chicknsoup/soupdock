@@ -19,7 +19,7 @@ use windows::{
             AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole,
             Endpoints::{
                 IAudioEndpointVolume, IAudioEndpointVolumeCallback,
-                IAudioEndpointVolumeCallback_Impl,
+                IAudioEndpointVolumeCallback_Impl, IAudioMeterInformation,
             },
             IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
             MMDeviceEnumerator, eConsole, eRender,
@@ -169,6 +169,8 @@ pub struct AudioWatch {
     devices: IMMNotificationClient,
     /// Current default device, its volume control and our callback on it.
     endpoint: Option<(String, IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
+    /// Live WASAPI peak meter for the current default audio output device.
+    meter: Option<IAudioMeterInformation>,
     window: isize,
     message: u32,
 }
@@ -199,6 +201,7 @@ impl AudioWatch {
             enumerator,
             devices,
             endpoint: None,
+            meter: None,
             window,
             message,
         })
@@ -294,11 +297,25 @@ impl AudioWatch {
             .into();
             if endpoint.RegisterControlChangeNotify(&callback).is_ok() {
                 self.endpoint = Some((id, endpoint, callback));
+                self.meter = device
+                    .Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)
+                    .ok();
             }
         }
     }
 
+    /// Reads the live WASAPI output peak level in `0.0..=1.0` without allocating.
+    #[must_use]
+    pub fn peak_level(&self) -> f32 {
+        let Some(meter) = &self.meter else {
+            return 0.0;
+        };
+        // SAFETY: `meter` is a live COM interface on the UI STA thread.
+        unsafe { meter.GetPeakValue().unwrap_or(0.0).clamp(0.0, 1.0) }
+    }
+
     fn unbind(&mut self) {
+        self.meter = None;
         if let Some((_, endpoint, callback)) = self.endpoint.take() {
             // SAFETY: Unregisters the callback registered on this endpoint.
             unsafe {

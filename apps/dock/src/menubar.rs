@@ -87,7 +87,10 @@ use crate::{
         IDLE_NOTCH_WIDTH, ISLAND_EXPANDED_WIDTH, ISLAND_SINGLE_WIDTH, IslandAction,
         IslandAvailability, IslandGeometry, IslandHit, IslandTab as Island, Span, TAB_BAR_HEIGHT,
         VolumeTrack,
-        music::{draw_bubble_player, draw_compact_player, prepare_bubble_music, track_title},
+        music::{
+            VisualizerControls, draw_bubble_player, draw_compact_player, prepare_bubble_music,
+            track_accent_color, track_title,
+        },
         shelf::{self, FileShelf},
         timer, toggle_panel,
         usage::{
@@ -129,6 +132,8 @@ const TRAY_CHECK_MS: u32 = 150;
 const FOLD_TIMER: usize = 9;
 /// 1 Hz tick for the Dynamic Island Focus Timer, armed ONLY while running.
 const FOCUS_TIMER: usize = 12;
+/// ~25 Hz tick for the compact WASAPI music visualizer, armed ONLY while playing & visible.
+const VISUALIZER_TIMER: usize = 13;
 /// Extra clickable room around an item.
 const HIT_SLOP: f32 = 7.0;
 
@@ -932,6 +937,8 @@ pub struct MenuBar {
     volume_controls: Option<VolumeControls>,
     progress_controls: Option<ProgressControls>,
     progress_timer: bool,
+    visualizer: Option<VisualizerControls>,
+    visualizer_timer: bool,
     last_timeline: Option<(String, String, media::Timeline)>,
     usage_scroll: f32,
     usage_viewport: Option<UsageViewport>,
@@ -1162,6 +1169,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER if w.0 == PINNED_TRAY_TIMER => app::menu_bar_sync_pinned_tray(),
         WM_TIMER if w.0 == FOLD_TIMER => app::menu_bar_fold_done(),
         WM_TIMER if w.0 == FOCUS_TIMER => app::menu_bar_focus_timer_tick(),
+        WM_TIMER if w.0 == VISUALIZER_TIMER => app::menu_bar_visualizer_tick(),
         WM_CAPTURECHANGED => {
             // Avoid reentering the app borrow inside Set/ReleaseCapture.
             unsafe {
@@ -1585,6 +1593,8 @@ impl MenuBar {
             volume_controls: None,
             progress_controls: None,
             progress_timer: false,
+            visualizer: None,
+            visualizer_timer: false,
             last_timeline: None,
             usage_scroll: 0.0,
             usage_viewport: None,
@@ -2438,6 +2448,7 @@ impl MenuBar {
     /// Positions the window and reserves (or frees) its strip of the screen.
     fn place(&mut self) -> Result<()> {
         self.sync_progress_watch();
+        self.sync_visualizer_timer();
         let bounds = self.bounds;
         let bar_height = bounds.bottom - bounds.top;
         if bar_height <= 0 {
@@ -3969,6 +3980,7 @@ impl MenuBar {
         self.island_hits.clear();
         self.volume_controls = None;
         self.progress_controls = None;
+        self.visualizer = None;
         self.usage_viewport = None;
         self.triggers_span = Span::default();
         self.panel_span = Span::default();
@@ -4126,7 +4138,13 @@ impl MenuBar {
         let prepared_music = if style == IslandStyle::Bubble
             && let Some(track) = &look.track
         {
-            Some(prepare_bubble_music(gfx, look.scale, look.light, track)?)
+            Some(prepare_bubble_music(
+                gfx,
+                look.scale,
+                look.light,
+                track,
+                look.widgets.island_music_visualizer,
+            )?)
         } else {
             None
         };
@@ -4517,18 +4535,21 @@ impl MenuBar {
                 Island::Music => {
                     if let Some(track) = &look.track {
                         match style {
-                            IslandStyle::Notch => draw_compact_player(
-                                gfx,
-                                &content,
-                                geometry,
-                                geometry.width,
-                                compact_height,
-                                track,
-                                cover.as_ref(),
-                            )?,
+                            IslandStyle::Notch => {
+                                self.visualizer = draw_compact_player(
+                                    gfx,
+                                    &content,
+                                    geometry,
+                                    geometry.width,
+                                    compact_height,
+                                    track,
+                                    cover.as_ref(),
+                                    look.widgets.island_music_visualizer,
+                                )?;
+                            }
                             IslandStyle::Bubble => {
                                 if let Some(prepared) = &prepared_music {
-                                    draw_bubble_player(
+                                    self.visualizer = draw_bubble_player(
                                         gfx,
                                         &content,
                                         geometry,
@@ -4536,6 +4557,7 @@ impl MenuBar {
                                         track,
                                         prepared,
                                         cover.as_ref(),
+                                        look.widgets.island_music_visualizer,
                                     )?;
                                 }
                             }
@@ -4975,11 +4997,36 @@ impl MenuBar {
             px(32.0),
             IslandAction::Toggle(Island::Music),
         ));
-        let tile = px(34.0);
+        let accent = track_accent_color(track, geometry.light);
+        let tile = px(40.0);
+        let cover_x = px(25.0);
+        let cover_y = px(42.0);
         if let Some(cover) = cover {
-            add_visual(c, layers, &cover.cast()?, px(25.0), px(46.0), tile, tile)?;
+            // Subtle accent glow halo behind the 40px album cover.
+            add_rounded_box(
+                c,
+                layers,
+                cover_x - px(2.0),
+                cover_y - px(2.0),
+                tile + px(4.0),
+                tile + px(4.0),
+                px(10.0),
+                rgba(
+                    accent.R,
+                    accent.G,
+                    accent.B,
+                    if geometry.light { 42 } else { 56 },
+                ),
+                Some(rgba(accent.R, accent.G, accent.B, 110)),
+            )?;
+            let cover_visual = add_visual(c, layers, &cover.cast()?, cover_x, cover_y, tile, tile)?;
+            let clip_geo = c.CreateRoundedRectangleGeometry()?;
+            clip_geo.SetSize(Vector2::new(tile, tile))?;
+            clip_geo.SetCornerRadius(Vector2::new(px(8.0), px(8.0)))?;
+            cover_visual.SetClip(&c.CreateGeometricClipWithGeometry(&clip_geo)?)?;
         }
-        let available = geometry.width - px(91.0);
+        let text_x = cover_x + tile + px(11.0);
+        let available = (geometry.width - text_x - px(24.0)).max(px(60.0));
         let title = gfx.text_brush_fitted(
             track_title(track),
             geometry.scale,
@@ -4989,15 +5036,15 @@ impl MenuBar {
             available,
         )?;
         let title_y = if track.artist.trim().is_empty() {
-            px(63.0) - title.height / 2.0
+            cover_y + (tile - title.height) / 2.0
         } else {
-            px(47.0)
+            cover_y + px(3.0)
         };
         add_visual(
             c,
             layers,
             &title.brush.cast()?,
-            px(69.0),
+            text_x,
             title_y,
             title.width,
             title.height,
@@ -5009,8 +5056,8 @@ impl MenuBar {
                 c,
                 layers,
                 &artist.brush.cast()?,
-                px(69.0),
-                px(65.0),
+                text_x,
+                cover_y + px(21.0),
                 artist.width,
                 artist.height,
             )?
@@ -5033,7 +5080,7 @@ impl MenuBar {
         ] {
             let size = px(34.0);
             let x = center + px(offset) - size / 2.0;
-            let y = px(89.0);
+            let y = px(91.0);
             let main = matches!(control, MediaControl::PlayPause);
             if main {
                 add_rounded_box(
@@ -5044,8 +5091,13 @@ impl MenuBar {
                     size,
                     size,
                     size / 2.0,
-                    geometry.control_fill(),
-                    Some(geometry.border()),
+                    rgba(
+                        accent.R,
+                        accent.G,
+                        accent.B,
+                        if geometry.light { 38 } else { 52 },
+                    ),
+                    Some(rgba(accent.R, accent.G, accent.B, 115)),
                 )?;
             }
             let symbol = gfx.glyph_brush(&[(glyph, 1.0)], geometry.scale, ink)?;
@@ -5341,6 +5393,7 @@ impl MenuBar {
         let position = timeline.position_at(now);
         let filled = (width * (position.as_secs_f64() / timeline.duration.as_secs_f64()) as f32)
             .clamp(0.0, width);
+        let fill_color = track_accent_color(track, geometry.light);
         let (_, fill) = retained_rounded_box(
             c,
             layers,
@@ -5349,11 +5402,7 @@ impl MenuBar {
             width,
             px(4.0),
             px(2.0),
-            if geometry.light {
-                rgba(40, 48, 58, 220)
-            } else {
-                rgba(240, 244, 250, 235)
-            },
+            fill_color,
             None,
         )?;
         fill.SetSize(Vector2::new(filled, px(4.0)))?;
@@ -5442,6 +5491,50 @@ impl MenuBar {
     /// Whether this bar shows the music popup now.
     fn music_popup_shown(&self) -> bool {
         self.panel == Some(Island::Music) && self.visible && (!self.auto_hide || self.revealed)
+    }
+
+    fn sync_visualizer_timer(&mut self) {
+        let playing = self
+            .look
+            .as_ref()
+            .and_then(|look| look.track.as_ref())
+            .is_some_and(|track| track.playing);
+        let active = self.visualizer.is_some()
+            && self.widgets.island_music_visualizer
+            && playing
+            && self.visible
+            && (!self.auto_hide || self.revealed);
+        if active != self.visualizer_timer {
+            // SAFETY: Arms/kills ~25 Hz timer on our live window ONLY while music plays & is visible.
+            unsafe {
+                self.visualizer_timer = if active {
+                    SetTimer(Some(self.hwnd), VISUALIZER_TIMER, 40, None) != 0
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), VISUALIZER_TIMER);
+                    false
+                };
+            }
+        }
+        if !playing && let Some(viz) = &mut self.visualizer {
+            let _ = viz.update(0.0, false);
+        }
+    }
+
+    pub fn visualizer_tick(&mut self) -> Result<()> {
+        let playing = self
+            .look
+            .as_ref()
+            .and_then(|look| look.track.as_ref())
+            .is_some_and(|track| track.playing);
+        if !playing || !self.widgets.island_music_visualizer {
+            self.sync_visualizer_timer();
+            return Ok(());
+        }
+        let peak = self.audio.as_ref().map_or(0.0, AudioWatch::peak_level);
+        if let Some(viz) = &mut self.visualizer {
+            viz.update(peak, true)?;
+        }
+        Ok(())
     }
 
     fn sync_focus_timer(&mut self) {
@@ -6585,6 +6678,12 @@ impl Drop for MenuBar {
             // SAFETY: Kills our own focus timer before destroying the window.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), FOCUS_TIMER);
+            }
+        }
+        if self.visualizer_timer {
+            // SAFETY: Kills our own visualizer timer before destroying the window.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), VISUALIZER_TIMER);
             }
         }
         if self.mirror.is_none() {

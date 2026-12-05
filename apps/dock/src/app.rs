@@ -109,12 +109,12 @@ pub use events::{
     menu_bar_registry_changed, menu_bar_right_clicked, menu_bar_scrolled,
     menu_bar_shelf_drag_enter, menu_bar_shelf_drag_leave, menu_bar_shelf_drag_over,
     menu_bar_shelf_drop, menu_bar_slider_press, menu_bar_slider_release, menu_bar_sync_pinned_tray,
-    menu_bar_tick, menu_bar_timer_app_picked, menu_bar_tray_tick, menu_bar_volume_flush,
-    menu_bar_volume_popup_timeout, multi_window_view_dismiss, multi_window_view_middle_click,
-    multi_window_view_press, multi_window_view_release, multi_window_view_scroll,
-    multi_window_view_tick, on_clipboard_popup_message, on_secondary_dock_input,
-    on_start_menu_message, tray_menu_input, tray_menu_tick, widget_context_menu,
-    widget_dismiss_overlay, widget_move, widget_press, widget_release,
+    menu_bar_tick, menu_bar_timer_app_picked, menu_bar_tray_tick, menu_bar_visualizer_tick,
+    menu_bar_volume_flush, menu_bar_volume_popup_timeout, multi_window_view_dismiss,
+    multi_window_view_middle_click, multi_window_view_press, multi_window_view_release,
+    multi_window_view_scroll, multi_window_view_tick, on_clipboard_popup_message,
+    on_secondary_dock_input, on_start_menu_message, tray_menu_input, tray_menu_tick,
+    widget_context_menu, widget_dismiss_overlay, widget_move, widget_press, widget_release,
 };
 pub(crate) use input::primary_button_down;
 pub use lifecycle::{request_quit, run};

@@ -1,16 +1,23 @@
-//! Dynamic Island — Music compact trigger & bubble helpers.
+//! Dynamic Island — Music compact trigger, bubble helpers, album art accent color,
+//! and retained 4-bar WASAPI audio equalizer visualizer.
 
 use anyhow::Result;
 use windows::{
-    UI::Composition::{CompositionSurfaceBrush, VisualCollection},
+    UI::{
+        Color,
+        Composition::{
+            CompositionRoundedRectangleGeometry, CompositionSurfaceBrush, VisualCollection,
+        },
+    },
     core::Interface,
 };
+use windows_numerics::Vector2;
 
 use super::{BUBBLE_MUSIC_WIDTH, IslandGeometry};
 use crate::{
     gfx::{Gfx, Ink, LabelBrush},
     media::Track,
-    menubar::add_visual,
+    menubar::{add_visual, retained_rounded_box, rgba},
     strings,
 };
 
@@ -20,6 +27,128 @@ pub(crate) fn track_title(track: &Track) -> &str {
     } else {
         &track.title
     }
+}
+
+/// Resolves a readable accent color for `track`, using its extracted album-art
+/// accent when available or a clean theme-aware fallback otherwise.
+pub(crate) fn track_accent_color(track: &Track, light: bool) -> Color {
+    if let Some((r, g, b)) = track.accent {
+        if light {
+            // Deepen slightly so accent stays crisp on bright glass surfaces.
+            rgba(
+                (f32::from(r) * 0.78) as u8,
+                (f32::from(g) * 0.78) as u8,
+                (f32::from(b) * 0.78) as u8,
+                240,
+            )
+        } else {
+            rgba(r, g, b, 245)
+        }
+    } else if light {
+        rgba(56, 138, 86, 235)
+    } else {
+        rgba(167, 212, 137, 245)
+    }
+}
+
+/// Retained DirectComposition geometries for the 4 compact equalizer bars.
+/// Updated at ~25 Hz from live WASAPI output peak with zero visual-tree rebuilds.
+pub(crate) struct VisualizerControls {
+    bars: [CompositionRoundedRectangleGeometry; 4],
+    bar_width: f32,
+    min_height: f32,
+    max_height: f32,
+    phase: f32,
+    smoothed_peak: f32,
+}
+
+impl VisualizerControls {
+    pub(crate) fn update(&mut self, peak: f32, playing: bool) -> Result<()> {
+        let target = if playing {
+            // Boost quiet signals gently so normal listening volume dances visibly.
+            (peak.clamp(0.0, 1.0).powf(0.65)).max(0.14)
+        } else {
+            0.0
+        };
+        let alpha = if target > self.smoothed_peak {
+            0.55
+        } else {
+            0.25
+        };
+        self.smoothed_peak += (target - self.smoothed_peak) * alpha;
+        if playing {
+            self.phase = (self.phase + 0.42) % std::f32::consts::TAU;
+        }
+        let span = (self.max_height - self.min_height).max(1.0);
+        let weights = [0.78_f32, 1.0, 0.88, 0.68];
+        let phase_offsets = [0.0_f32, 1.35, 2.55, 3.85];
+
+        for (i, bar) in self.bars.iter().enumerate() {
+            let h = if playing {
+                let wave = 0.55 + 0.45 * (self.phase + phase_offsets[i]).sin().abs();
+                (self.min_height + span * self.smoothed_peak * weights[i] * wave)
+                    .clamp(self.min_height, self.max_height)
+            } else {
+                self.min_height
+            };
+            let y = (self.max_height - h) / 2.0;
+            bar.SetSize(Vector2::new(self.bar_width, h))?;
+            bar.SetOffset(Vector2::new(0.0, y))?;
+            bar.SetCornerRadius(Vector2::new(
+                self.bar_width / 2.0,
+                (self.bar_width / 2.0).min(h / 2.0),
+            ))?;
+        }
+        Ok(())
+    }
+}
+
+fn build_visualizer_bars(
+    gfx: &Gfx,
+    layers: &VisualCollection,
+    geometry: IslandGeometry,
+    x: f32,
+    container_height: f32,
+    accent: Color,
+    playing: bool,
+) -> Result<VisualizerControls> {
+    let c = &gfx.compositor;
+    let px = |v: f32| geometry.px(v);
+    let bar_width = px(2.5).max(2.0);
+    let gap = px(2.0).max(1.5);
+    let max_height = px(13.0).min(container_height - px(6.0)).max(px(6.0));
+    let min_height = px(3.0).max(2.0);
+    let top = ((container_height - max_height) / 2.0).round();
+
+    let mut geometries = Vec::with_capacity(4);
+    for i in 0..4 {
+        let bx = x + i as f32 * (bar_width + gap);
+        let (_, rect) = retained_rounded_box(
+            c,
+            layers,
+            bx,
+            top,
+            bar_width,
+            max_height,
+            bar_width / 2.0,
+            accent,
+            None,
+        )?;
+        geometries.push(rect);
+    }
+    let bars: [CompositionRoundedRectangleGeometry; 4] = geometries
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("visualizer bars"))?;
+    let mut controls = VisualizerControls {
+        bars,
+        bar_width,
+        min_height,
+        max_height,
+        phase: 0.0,
+        smoothed_peak: if playing { 0.35 } else { 0.0 },
+    };
+    controls.update(if playing { 0.35 } else { 0.0 }, playing)?;
+    Ok(controls)
 }
 
 pub(crate) struct BubbleMusic {
@@ -33,13 +162,15 @@ pub(crate) fn prepare_bubble_music(
     scale: f32,
     light: bool,
     track: &Track,
+    visualizer_enabled: bool,
 ) -> Result<BubbleMusic> {
     let px = |v: f32| (v * scale).round();
     let ink = if light { Ink::Dark } else { Ink::Light };
     let artwork_size = px(18.0);
     let left_pad = px(10.0);
     let gap = px(6.0);
-    let right_pad = px(8.0);
+    let viz_reserve = if visualizer_enabled { px(22.0) } else { 0.0 };
+    let right_pad = px(8.0) + viz_reserve;
     let max_text =
         (px(BUBBLE_MUSIC_WIDTH) - left_pad - artwork_size - gap - right_pad).max(px(18.0));
     let label = gfx.text_brush_fitted(track_title(track), scale, 11.5, true, ink, max_text)?;
@@ -53,6 +184,7 @@ pub(crate) fn prepare_bubble_music(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_compact_player(
     gfx: &Gfx,
     layers: &VisualCollection,
@@ -61,14 +193,22 @@ pub(crate) fn draw_compact_player(
     height: f32,
     track: &Track,
     cover: Option<&CompositionSurfaceBrush>,
-) -> Result<()> {
+    visualizer_enabled: bool,
+) -> Result<Option<VisualizerControls>> {
     let c = &gfx.compositor;
     let px = |v| geometry.px(v);
     let ink = geometry.ink();
     let side = px(18.0).min(height).min(width);
     let x = px(23.0) + side;
-    let show_title = width > x + px(18.0);
-    let note_x = if show_title {
+    let show_viz = visualizer_enabled && width >= px(76.0);
+    let viz_width = px(16.0);
+    let right_pad = if show_viz {
+        px(16.0) + viz_width + px(6.0)
+    } else {
+        px(13.0)
+    };
+    let show_title = width > x + px(18.0) + if show_viz { viz_width + px(6.0) } else { 0.0 };
+    let note_x = if show_title || show_viz {
         px(18.0)
     } else {
         (width - side) / 2.0
@@ -92,7 +232,7 @@ pub(crate) fn draw_compact_player(
             11.5,
             true,
             ink,
-            width - x - px(13.0),
+            (width - x - right_pad).max(px(16.0)),
         )?;
         add_visual(
             c,
@@ -104,9 +244,23 @@ pub(crate) fn draw_compact_player(
             label.height,
         )?;
     }
-    Ok(())
+    if show_viz {
+        let accent = track_accent_color(track, geometry.light);
+        let viz_x = (width - px(16.0) - viz_width).max(x);
+        return Ok(Some(build_visualizer_bars(
+            gfx,
+            layers,
+            geometry,
+            viz_x,
+            height,
+            accent,
+            track.playing,
+        )?));
+    }
+    Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_bubble_player(
     gfx: &Gfx,
     layers: &VisualCollection,
@@ -115,7 +269,8 @@ pub(crate) fn draw_bubble_player(
     track: &Track,
     prepared: &BubbleMusic,
     cover: Option<&CompositionSurfaceBrush>,
-) -> Result<()> {
+    visualizer_enabled: bool,
+) -> Result<Option<VisualizerControls>> {
     let width = geometry.width;
     let c = &gfx.compositor;
     let px = |v| geometry.px(v);
@@ -123,11 +278,17 @@ pub(crate) fn draw_bubble_player(
     let side = prepared.artwork_size.min(height).min(width);
     let left_pad = px(10.0);
     let gap = px(6.0);
-    let right_pad = px(8.0);
+    let show_viz = visualizer_enabled && width >= px(64.0);
+    let viz_width = px(16.0);
+    let right_pad = if show_viz {
+        px(10.0) + viz_width + px(6.0)
+    } else {
+        px(8.0)
+    };
     let text_x = left_pad + side + gap;
     let max_label_width = width - text_x - right_pad;
     let show_title = max_label_width >= px(18.0);
-    let note_x = if show_title {
+    let note_x = if show_title || show_viz {
         left_pad
     } else {
         (width - side) / 2.0
@@ -169,5 +330,18 @@ pub(crate) fn draw_bubble_player(
             label.height,
         )?;
     }
-    Ok(())
+    if show_viz {
+        let accent = track_accent_color(track, geometry.light);
+        let viz_x = (width - px(10.0) - viz_width).max(text_x);
+        return Ok(Some(build_visualizer_bars(
+            gfx,
+            layers,
+            geometry,
+            viz_x,
+            height,
+            accent,
+            track.playing,
+        )?));
+    }
+    Ok(None)
 }

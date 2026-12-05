@@ -537,6 +537,13 @@ pub fn menu_bar_progress_tick() {
     });
 }
 
+pub fn menu_bar_visualizer_tick() {
+    with_app("visualizador multimedia", |app| match &mut app.menubar {
+        Some(bar) => bar.visualizer_tick(),
+        None => Ok(()),
+    });
+}
+
 pub fn menu_bar_focus_timer_tick() {
     with_app("temporizador de enfoque", |app| {
         if let Some(bar) = &mut app.menubar {
