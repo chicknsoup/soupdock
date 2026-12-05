@@ -50,7 +50,12 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM},
         Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute},
         System::{
-            LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime,
+            LibraryLoader::GetModuleHandleW,
+            Ole::{
+                DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, RegisterDragDrop,
+                RevokeDragDrop,
+            },
+            SystemInformation::GetLocalTime,
             WinRT::Composition::ICompositorDesktopInterop,
         },
         UI::Input::KeyboardAndMouse::{
@@ -83,6 +88,7 @@ use crate::{
         IslandAvailability, IslandGeometry, IslandHit, IslandTab as Island, Span, TAB_BAR_HEIGHT,
         VolumeTrack,
         music::{draw_bubble_player, draw_compact_player, prepare_bubble_music, track_title},
+        shelf::{self, FileShelf},
         toggle_panel,
         usage::{
             IslandProvider, draw_bubble_usage, draw_compact_usage, draw_usage_row,
@@ -452,6 +458,10 @@ struct Look {
     panel: Option<Island>,
     usage_refreshing: bool,
     track: Option<Track>,
+    shelf_count: usize,
+    shelf_page: usize,
+    shelf_drag_active: bool,
+    shelf_rev: u64,
     /// The button whose panel is open: it shows pressed.
     held: Option<Action>,
     /// Windows' own tray flyout is open, opened from the arrow.
@@ -553,7 +563,9 @@ impl Look {
     }
 
     fn panel_tab_bar_height(&self) -> f32 {
-        if self.island_availability().show_tab_bar(self.panel) {
+        if self.widgets.island_style == IslandStyle::Bubble
+            && self.island_availability().show_tab_bar(self.panel)
+        {
             TAB_BAR_HEIGHT
         } else {
             0.0
@@ -563,6 +575,9 @@ impl Look {
     fn panel_content_height(&self) -> f32 {
         let base = match self.panel {
             Some(Island::Music | Island::Volume) => 180.0,
+            Some(Island::Shelf) => {
+                shelf::shelf_panel_height(self.shelf_count, self.shelf_drag_active)
+            }
             Some(Island::Usage) => {
                 74.0 + Provider::ALL
                     .into_iter()
@@ -640,9 +655,11 @@ struct ExitAnimation {
 /// track labels and the rest of the menu bar keep their existing visual tree.
 struct VolumeControls {
     fill: CompositionRoundedRectangleGeometry,
-    value: SpriteVisual,
+    value: Option<SpriteVisual>,
     geometry: IslandGeometry,
     height: f32,
+    width: f32,
+    horizontal: bool,
     position_percent: Option<u8>,
     label_percent: u8,
 }
@@ -654,6 +671,7 @@ struct ProgressControls {
     total: SpriteVisual,
     geometry: IslandGeometry,
     width: f32,
+    filled_px: f32,
     elapsed_seconds: Option<u64>,
     total_seconds: Option<u64>,
 }
@@ -662,10 +680,15 @@ impl ProgressControls {
     fn paint(&mut self, gfx: &Gfx, timeline: media::Timeline, now: Instant) -> Result<()> {
         let position = timeline.position_at(now);
         let px = |v| self.geometry.px(v);
-        let filled = self.width * (position.as_secs_f64() / timeline.duration.as_secs_f64()) as f32;
-        self.fill.SetSize(Vector2::new(filled, px(4.0)))?;
-        self.fill
-            .SetCornerRadius(Vector2::new(px(2.0).min(filled / 2.0), px(2.0)))?;
+        let filled = (self.width
+            * (position.as_secs_f64() / timeline.duration.as_secs_f64()) as f32)
+            .clamp(0.0, self.width);
+        if (filled - self.filled_px).abs() >= 0.25 {
+            self.fill.SetSize(Vector2::new(filled, px(4.0)))?;
+            self.fill
+                .SetCornerRadius(Vector2::new(px(2.0).min(filled / 2.0), px(2.0)))?;
+            self.filled_px = filled;
+        }
         for (visual, cached, seconds, right) in [
             (
                 &self.elapsed,
@@ -711,12 +734,19 @@ impl VolumeControls {
             return Ok(());
         }
         let px = |v| self.geometry.px(v);
-        let filled = self.height * f32::from(percent) / 100.0;
-        self.fill.SetSize(Vector2::new(px(4.0), filled))?;
-        self.fill
-            .SetOffset(Vector2::new(0.0, self.height - filled))?;
-        self.fill
-            .SetCornerRadius(Vector2::new(px(2.0), px(2.0).min(filled / 2.0)))?;
+        if self.horizontal {
+            let filled = (self.width * f32::from(percent) / 100.0).clamp(0.0, self.width);
+            self.fill.SetSize(Vector2::new(filled, px(4.0)))?;
+            self.fill
+                .SetCornerRadius(Vector2::new(px(2.0).min(filled / 2.0), px(2.0)))?;
+        } else {
+            let filled = self.height * f32::from(percent) / 100.0;
+            self.fill.SetSize(Vector2::new(px(4.0), filled))?;
+            self.fill
+                .SetOffset(Vector2::new(0.0, self.height - filled))?;
+            self.fill
+                .SetCornerRadius(Vector2::new(px(2.0), px(2.0).min(filled / 2.0)))?;
+        }
         self.position_percent = Some(percent);
         Ok(())
     }
@@ -724,22 +754,22 @@ impl VolumeControls {
     fn paint(&mut self, gfx: &Gfx, percent: u8) -> Result<()> {
         self.move_to(percent)?;
         if self.label_percent != percent {
-            let label = gfx.text_brush_sized(
-                &format!("{percent}%"),
-                self.geometry.scale,
-                10.5,
-                false,
-                self.geometry.ink(),
-            )?;
-            self.value
-                .SetBrush(&label.brush.cast::<CompositionBrush>()?)?;
-            self.value
-                .SetSize(Vector2::new(label.width, label.height))?;
-            self.value.SetOffset(Vector3::new(
-                (self.geometry.width - label.width) / 2.0,
-                self.geometry.px(12.0),
-                0.0,
-            ))?;
+            if let Some(value) = &self.value {
+                let label = gfx.text_brush_sized(
+                    &format!("{percent}%"),
+                    self.geometry.scale,
+                    10.5,
+                    false,
+                    self.geometry.ink(),
+                )?;
+                value.SetBrush(&label.brush.cast::<CompositionBrush>()?)?;
+                value.SetSize(Vector2::new(label.width, label.height))?;
+                value.SetOffset(Vector3::new(
+                    (self.geometry.width - label.width) / 2.0,
+                    self.geometry.px(12.0),
+                    0.0,
+                ))?;
+            }
             self.label_percent = percent;
         }
         Ok(())
@@ -878,10 +908,19 @@ pub struct MenuBar {
     volume_controls: Option<VolumeControls>,
     progress_controls: Option<ProgressControls>,
     progress_timer: bool,
+    last_timeline: Option<(String, String, media::Timeline)>,
     usage_scroll: f32,
     usage_viewport: Option<UsageViewport>,
     suppress_volume_release: bool,
     panel: Option<Island>,
+    last_tab: Option<Island>,
+    shelf: FileShelf,
+    shelf_page: usize,
+    shelf_rev: u64,
+    shelf_drag_files: Vec<String>,
+    shelf_drag_active: bool,
+    shelf_drag_opened: bool,
+    shelf_drag_press: Option<(f32, f32, Vec<String>)>,
     visual_height: i32,
     triggers_span: Span,
     panel_span: Span,
@@ -1515,10 +1554,23 @@ impl MenuBar {
             volume_controls: None,
             progress_controls: None,
             progress_timer: false,
+            last_timeline: None,
             usage_scroll: 0.0,
             usage_viewport: None,
             suppress_volume_release: false,
             panel: None,
+            last_tab: None,
+            shelf: if primary {
+                FileShelf::load()
+            } else {
+                FileShelf::default()
+            },
+            shelf_page: 0,
+            shelf_rev: 0,
+            shelf_drag_files: Vec::new(),
+            shelf_drag_active: false,
+            shelf_drag_opened: false,
+            shelf_drag_press: None,
             visual_height: 0,
             triggers_span: Span::default(),
             panel_span: Span::default(),
@@ -1559,6 +1611,9 @@ impl MenuBar {
         };
         // A copy draws once the primary bar gives it something to draw.
         if primary {
+            let target: IDropTarget = crate::drop::ShelfDropTarget.into();
+            // SAFETY: `hwnd` is a live STA UI window; revoked in `Drop`.
+            let _ = unsafe { RegisterDragDrop(hwnd, &target) };
             TICK_PENDING.store(false, Ordering::Relaxed);
             AUDIO_TICK_PENDING.store(false, Ordering::Relaxed);
             bar.update_status();
@@ -2233,8 +2288,12 @@ impl MenuBar {
             return self.progress_tick(gfx);
         }
         if let Some(span) = self.volume_drag {
-            let y = (point.y - self.bounds.top) as f32;
-            self.queue_volume(span, y);
+            let coord = if span.horizontal.is_some() {
+                (point.x - self.bounds.left) as f32
+            } else {
+                (point.y - self.bounds.top) as f32
+            };
+            self.queue_volume(span, coord);
             // A nonactivating background window may not receive mouse-up
             // outside its visible bounds. Reuse the existing popup pointer
             // check to finish the gesture without ever stealing app focus.
@@ -2242,7 +2301,7 @@ impl MenuBar {
             if pressed {
                 return self.paint_volume_preview(gfx);
             }
-            self.release_volume(Some(y))?;
+            self.release_volume(Some(coord))?;
         }
         if self.held.is_some() {
             return Ok(());
@@ -2273,7 +2332,8 @@ impl MenuBar {
             return self.progress_tick(gfx);
         }
         if let Some(span) = self.volume_drag {
-            self.queue_volume(span, y);
+            let coord = if span.horizontal.is_some() { x } else { y };
+            self.queue_volume(span, coord);
             return self.paint_volume_preview(gfx);
         }
         let bar_height = (self.bounds.bottom - self.bounds.top) as f32;
@@ -2611,7 +2671,29 @@ impl MenuBar {
         {
             match action {
                 IslandAction::Toggle(island) => {
-                    self.panel = toggle_panel(self.panel, island);
+                    if self.panel.is_none() {
+                        let target = self
+                            .last_tab
+                            .filter(|&tab| {
+                                self.look.as_ref().is_some_and(|look| {
+                                    look.island_availability()
+                                        .validate_open(Some(tab))
+                                        .is_some()
+                                })
+                            })
+                            .unwrap_or(island);
+                        self.panel = Some(target);
+                        if !matches!(target, Island::Volume) {
+                            self.last_tab = Some(target);
+                        }
+                    } else {
+                        self.panel = toggle_panel(self.panel, island);
+                        if let Some(tab) = self.panel
+                            && !matches!(tab, Island::Volume)
+                        {
+                            self.last_tab = Some(tab);
+                        }
+                    }
                     if self.panel.is_some() {
                         let mut track = TRACKMOUSEEVENT {
                             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2626,6 +2708,9 @@ impl MenuBar {
                 IslandAction::SwitchTab(tab) => {
                     if self.panel != Some(tab) {
                         self.panel = Some(tab);
+                    }
+                    if !matches!(tab, Island::Volume) {
+                        self.last_tab = Some(tab);
                     }
                 }
                 IslandAction::Refresh => {
@@ -2655,6 +2740,29 @@ impl MenuBar {
                     self.scroll_usage(f32::from(direction) * 72.0)?;
                     return Ok(());
                 }
+                IslandAction::ShelfRemove(index) => {
+                    if self.shelf.remove_at(index) {
+                        self.shelf_page = self
+                            .shelf_page
+                            .min(shelf::max_page_offset(self.shelf.len()));
+                        self.shelf_rev = self.shelf_rev.wrapping_add(1);
+                    }
+                }
+                IslandAction::ShelfClear => {
+                    if self.shelf.clear() {
+                        self.shelf_page = 0;
+                        self.shelf_rev = self.shelf_rev.wrapping_add(1);
+                    }
+                }
+                IslandAction::ShelfPage(delta) => {
+                    let max_offset = shelf::max_page_offset(self.shelf.len());
+                    if delta < 0 {
+                        self.shelf_page = self.shelf_page.saturating_sub(1);
+                    } else {
+                        self.shelf_page = (self.shelf_page + 1).min(max_offset);
+                    }
+                }
+                IslandAction::ShelfDragItem(_) | IslandAction::ShelfDragAll => return Ok(()),
             }
             self.refresh(gfx)?;
             if matches!(
@@ -2970,12 +3078,17 @@ impl MenuBar {
             ActiveProviders::default()
         };
         let track = self.media.as_ref().and_then(media::Watch::snapshot);
-        self.panel = available_panel(
-            self.panel,
-            track.is_some(),
-            active_providers.any(),
-            self.status.volume.is_some(),
-        );
+        self.panel = IslandAvailability {
+            music: track.is_some(),
+            usage: active_providers.any(),
+            volume: self.status.volume.is_some(),
+            shelf: self.widgets.island_shelf,
+            ..Default::default()
+        }
+        .validate_open(self.panel);
+        if self.panel == Some(Island::Shelf) {
+            self.shelf.refresh_existence();
+        }
         if !active_providers.any() {
             if let Some(usage) = &mut self.usage {
                 usage.mark_inactive();
@@ -3017,6 +3130,10 @@ impl MenuBar {
             panel: self.panel,
             usage_refreshing: self.usage.as_ref().is_some_and(UsageMonitor::is_refreshing),
             track,
+            shelf_count: self.shelf.len(),
+            shelf_page: self.shelf_page,
+            shelf_drag_active: self.shelf_drag_active,
+            shelf_rev: self.shelf_rev,
             held: self.held,
             windows_tray: self.windows_tray,
             picture: self.picture.as_ref().map(|(file, _)| file.clone()),
@@ -3120,12 +3237,14 @@ impl MenuBar {
             self.look = Some(look);
             return self.progress_tick(gfx);
         }
-        self.panel = available_panel(
-            self.panel,
-            look.track.is_some(),
-            look.usage_enabled,
-            look.status.volume.is_some(),
-        );
+        self.panel = IslandAvailability {
+            music: look.track.is_some(),
+            usage: look.usage_enabled,
+            volume: look.status.volume.is_some(),
+            shelf: look.widgets.island_shelf,
+            ..Default::default()
+        }
+        .validate_open(self.panel);
         look.panel = self.panel;
         self.apply_look(gfx, look)
     }
@@ -3133,12 +3252,14 @@ impl MenuBar {
     fn apply_look(&mut self, gfx: &Gfx, mut look: Look) -> Result<()> {
         look.active_providers = look.usage.visible_providers(look.active_providers);
         look.usage_enabled &= look.active_providers.any();
-        self.panel = available_panel(
-            look.panel,
-            look.track.is_some(),
-            look.usage_enabled,
-            look.status.volume.is_some(),
-        );
+        self.panel = IslandAvailability {
+            music: look.track.is_some(),
+            usage: look.usage_enabled,
+            volume: look.status.volume.is_some(),
+            shelf: look.widgets.island_shelf,
+            ..Default::default()
+        }
+        .validate_open(look.panel);
         look.panel = self.panel;
         if look.panel != Some(Island::Usage) {
             self.usage_scroll = 0.0;
@@ -3383,7 +3504,13 @@ impl MenuBar {
         let px = |logical: f32| (logical * scale).round();
         let screen = look.screen;
         let (width, height) = ((screen.right - screen.left) as f32, px(HEIGHT));
-        let panel_bottom = height + px(PANEL_GAP) + px(look.panel_height());
+        let expanded_notch = look.widgets.island_style == IslandStyle::Notch
+            && matches!(
+                look.panel,
+                Some(Island::Music | Island::Shelf | Island::Usage)
+            );
+        let panel_bottom =
+            height + if expanded_notch { 0.0 } else { px(PANEL_GAP) } + px(look.panel_height());
         let visual_height = if look.panel.is_some() {
             panel_bottom + px(PANEL_SHADOW_MARGIN)
         } else {
@@ -3923,8 +4050,85 @@ impl MenuBar {
             ),
         };
         let [(_, music), (_, usage)] = triggers;
+        let show_shelf_badge =
+            look.widgets.island_shelf && (look.shelf_count > 0 || look.shelf_drag_active);
+        let expanded_tabs = look.island_availability().expanded_tabs();
+
+        // Unified NotchPixel-style expansion: when `IslandStyle::Notch` is expanded,
+        // the notch itself grows seamlessly from y = 0 (curved top ears + rounded bottom)
+        // instead of detaching into a separate floating popup below the bar.
+        if style == IslandStyle::Notch
+            && let Some(kind @ (Island::Music | Island::Shelf | Island::Usage)) = look.panel
+        {
+            let desired = px(match kind {
+                Island::Shelf => 460.0,
+                Island::Music => 400.0,
+                Island::Usage | Island::Volume => ISLAND_EXPANDED_WIDTH,
+            });
+            let notch_w = desired.min(width);
+            let notch_left = ((width - notch_w) / 2.0)
+                .clamp(0.0, (width - notch_w).max(0.0))
+                .round();
+            let notch_span = Span {
+                left: notch_left,
+                right: notch_left + notch_w,
+            };
+            self.panel_span = notch_span;
+            let active_span = self.panel_span;
+            self.triggers_span = active_span;
+            let panel_h = px(look.panel_height());
+            let total_h = bar_height + panel_h;
+            let notch_geo = island_geometry(active_span, 0.0, look);
+            let surface = island_surface(gfx, look, layers, notch_geo, total_h)?;
+            island::draw_notch_tab_bar(
+                gfx,
+                &surface,
+                notch_geo,
+                bar_height,
+                kind,
+                &expanded_tabs,
+                &mut self.island_hits,
+            )?;
+
+            let body_geo = island_geometry(active_span, bar_height, look);
+            let body_container = gfx.compositor.CreateContainerVisual()?;
+            body_container.SetOffset(Vector3::new(0.0, bar_height, 0.0))?;
+            body_container.SetSize(Vector2::new(active_span.width(), panel_h))?;
+            surface.InsertAtTop(&body_container)?;
+            let body_layers = body_container.Children()?;
+
+            match kind {
+                Island::Shelf => {
+                    shelf::draw_shelf_panel(
+                        gfx,
+                        &body_layers,
+                        body_geo,
+                        panel_h,
+                        self.shelf.entries(),
+                        look.shelf_page,
+                        look.shelf_drag_active,
+                        &mut self.island_hits,
+                    )?;
+                }
+                Island::Music => {
+                    if let Some(track) = &look.track {
+                        self.draw_player(gfx, &body_layers, body_geo, track, cover.as_ref())?;
+                        self.draw_inline_volume(gfx, &body_layers, body_geo)?;
+                    }
+                }
+                Island::Usage => {
+                    let providers = island_providers(look);
+                    self.draw_usage_panel(gfx, &body_layers, body_geo, panel_h, look, &providers)?;
+                }
+                Island::Volume => {}
+            }
+            return Ok(());
+        }
         let (Some(first), Some(last)) = (music.or(usage), usage.or(music)) else {
-            if look.widgets.island_always_visible {
+            let need_pill = show_shelf_badge
+                || look.widgets.island_always_visible
+                || look.panel == Some(Island::Shelf);
+            if need_pill {
                 let bounds = Span {
                     left: left_end + px(8.0),
                     right: match style {
@@ -3932,23 +4136,29 @@ impl MenuBar {
                         IslandStyle::Bubble => right_start,
                     },
                 };
-                let idle_w = px(match style {
+                let pill_w = px(match style {
                     IslandStyle::Notch => IDLE_NOTCH_WIDTH,
-                    IslandStyle::Bubble => IDLE_BUBBLE_WIDTH,
+                    IslandStyle::Bubble => {
+                        if show_shelf_badge {
+                            58.0
+                        } else {
+                            IDLE_BUBBLE_WIDTH
+                        }
+                    }
                 });
-                if bounds.width() >= idle_w {
+                if bounds.width() >= pill_w {
                     let left = match style {
-                        IslandStyle::Notch => (width / 2.0 - idle_w / 2.0)
-                            .clamp(bounds.left, (bounds.right - idle_w).max(bounds.left))
+                        IslandStyle::Notch => (width / 2.0 - pill_w / 2.0)
+                            .clamp(bounds.left, (bounds.right - pill_w).max(bounds.left))
                             .round(),
-                        IslandStyle::Bubble => (bounds.right - idle_w).max(bounds.left).round(),
+                        IslandStyle::Bubble => (bounds.right - pill_w).max(bounds.left).round(),
                     };
-                    let idle_span = Span {
+                    let pill_span = Span {
                         left,
-                        right: left + idle_w,
+                        right: left + pill_w,
                     };
-                    self.triggers_span = idle_span;
-                    let geometry = island_geometry(idle_span, 0.0, look);
+                    self.triggers_span = pill_span;
+                    let geometry = island_geometry(pill_span, 0.0, look);
                     let (compact, compact_height) = match style {
                         IslandStyle::Notch => (
                             island_surface(gfx, look, layers, geometry, bar_height)?,
@@ -3958,14 +4168,60 @@ impl MenuBar {
                             bubble_surface(gfx, look, layers, geometry, bar_height)?
                         }
                     };
-                    island::draw_idle_pill(gfx, &compact, geometry, compact_height)?;
+                    if show_shelf_badge {
+                        shelf::draw_compact_shelf(
+                            gfx,
+                            &compact,
+                            geometry,
+                            compact_height,
+                            look.shelf_count,
+                            look.shelf_drag_active,
+                        )?;
+                    } else {
+                        island::draw_idle_pill(gfx, &compact, geometry, compact_height)?;
+                    }
+                    if look.widgets.island_shelf {
+                        self.island_hits.push(IslandHit {
+                            bounds: (pill_span.left, 0.0, pill_span.right, bar_height),
+                            action: IslandAction::Toggle(Island::Shelf),
+                        });
+                    }
+                    if look.panel == Some(Island::Shelf) {
+                        self.draw_shelf_expanded(
+                            gfx,
+                            look,
+                            layers,
+                            width,
+                            bar_height,
+                            pill_span,
+                            &expanded_tabs,
+                        )?;
+                    }
                 }
             }
             return Ok(());
         };
+        let shelf_segment = if show_shelf_badge {
+            let seg_w = px(54.0);
+            let gap = px(6.0);
+            let right_limit = match style {
+                IslandStyle::Notch => right_start - px(8.0),
+                IslandStyle::Bubble => right_start,
+            };
+            if last.right + gap + seg_w <= right_limit {
+                Some(Span {
+                    left: last.right + gap,
+                    right: last.right + gap + seg_w,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.triggers_span = Span {
             left: first.left,
-            right: last.right,
+            right: shelf_segment.map_or(last.right, |s| s.right),
         };
         let geometry = island_geometry(self.triggers_span, 0.0, look);
         let (compact, compact_height, divider_inset) = match style {
@@ -3995,8 +4251,37 @@ impl MenuBar {
                 (compact_height - 2.0 * divider_inset).max(1.0),
             )?;
         }
+        if let Some(seg) = shelf_segment {
+            let sep_x = ((last.right + seg.left) / 2.0).round();
+            add_visual(
+                c,
+                &compact,
+                &c.CreateColorBrushWithColor(geometry.border())?.cast()?,
+                sep_x - self.triggers_span.left,
+                divider_inset,
+                px(1.0).max(1.0),
+                (compact_height - 2.0 * divider_inset).max(1.0),
+            )?;
+            let seg_geo = island_geometry(seg, 0.0, look);
+            let seg_vis = c.CreateContainerVisual()?;
+            seg_vis.SetSize(Vector2::new(seg_geo.width, compact_height))?;
+            seg_vis.SetOffset(Vector3::new(seg.left - self.triggers_span.left, 0.0, 0.0))?;
+            let seg_content = seg_vis.Children()?;
+            compact.InsertAtTop(&seg_vis)?;
+            shelf::draw_compact_shelf(
+                gfx,
+                &seg_content,
+                seg_geo,
+                compact_height,
+                look.shelf_count,
+                look.shelf_drag_active,
+            )?;
+            self.island_hits.push(IslandHit {
+                bounds: (sep_x, 0.0, seg.right, bar_height),
+                action: IslandAction::Toggle(Island::Shelf),
+            });
+        }
         let providers = island_providers(look);
-        let expanded_tabs = look.island_availability().expanded_tabs();
         for (kind, span) in triggers {
             let Some(span) = span else {
                 continue;
@@ -4036,7 +4321,7 @@ impl MenuBar {
                         }
                     }
                 }
-                Island::Volume => {}
+                Island::Shelf | Island::Volume => {}
                 Island::Usage => {
                     let anchors = match style {
                         IslandStyle::Notch => {
@@ -4055,7 +4340,7 @@ impl MenuBar {
             let (left, right) = match kind {
                 Island::Music => (span.left, divider.unwrap_or(span.right)),
                 Island::Usage => (divider.unwrap_or(span.left), span.right),
-                Island::Volume => (span.left, span.right),
+                Island::Shelf | Island::Volume => (span.left, span.right),
             };
             self.island_hits.push(IslandHit {
                 bounds: (left, 0.0, right, bar_height),
@@ -4065,7 +4350,7 @@ impl MenuBar {
                 continue;
             }
             let desired = px(match kind {
-                Island::Music => 360.0,
+                Island::Music | Island::Shelf => 360.0,
                 Island::Usage | Island::Volume => ISLAND_EXPANDED_WIDTH,
             });
             self.panel_span = match style {
@@ -4135,10 +4420,69 @@ impl MenuBar {
                     look,
                     &providers,
                 )?,
-                Island::Volume => {}
+                Island::Shelf | Island::Volume => {}
             }
         }
+        if look.panel == Some(Island::Shelf) {
+            let anchor = shelf_segment.unwrap_or(self.triggers_span);
+            self.draw_shelf_expanded(gfx, look, layers, width, bar_height, anchor, &expanded_tabs)?;
+        }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shelf_expanded(
+        &mut self,
+        gfx: &Gfx,
+        look: &Look,
+        layers: &VisualCollection,
+        width: f32,
+        bar_height: f32,
+        anchor: Span,
+        expanded_tabs: &[Island],
+    ) -> Result<()> {
+        let px = |logical: f32| (logical * look.scale).round();
+        let desired = px(360.0);
+        self.panel_span = match look.widgets.island_style {
+            IslandStyle::Notch => panel_span(anchor, width, desired),
+            IslandStyle::Bubble => bubble_panel_span(self.triggers_span, width, desired),
+        };
+        let geometry = island_geometry(self.panel_span, bar_height + px(PANEL_GAP), look);
+        let height = px(look.panel_height());
+        let theme = look.popup_theme();
+        let content = popup_surface(gfx, theme, layers, geometry, height, px(PANEL_RADIUS))?;
+        let tab_offset = island::draw_tab_bar(
+            gfx,
+            &content,
+            geometry,
+            Island::Shelf,
+            expanded_tabs,
+            &mut self.island_hits,
+        )?;
+        let body_geometry = IslandGeometry {
+            top: geometry.top + tab_offset,
+            ..geometry
+        };
+        let body_height = (height - tab_offset).max(0.0);
+        let body_layers = if tab_offset > 0.0 {
+            let container = gfx.compositor.CreateContainerVisual()?;
+            container.SetOffset(Vector3::new(0.0, tab_offset, 0.0))?;
+            container.SetSize(Vector2::new(geometry.width, body_height))?;
+            content.InsertAtTop(&container)?;
+            container.Children()?
+        } else {
+            content
+        };
+        shelf::draw_shelf_panel(
+            gfx,
+            &body_layers,
+            body_geometry,
+            body_height,
+            self.shelf.entries(),
+            look.shelf_page,
+            look.shelf_drag_active,
+            &mut self.island_hits,
+        )
     }
 
     fn draw_usage_panel(
@@ -4521,9 +4865,11 @@ impl MenuBar {
             value.SetOpacity(0.8)?;
             let mut controls = VolumeControls {
                 fill,
-                value,
+                value: Some(value),
                 geometry,
                 height,
+                width: 0.0,
+                horizontal: false,
                 position_percent: None,
                 label_percent: percent,
             };
@@ -4538,9 +4884,113 @@ impl MenuBar {
                     center_x: geometry.left + geometry.width / 2.0,
                     top: geometry.top + top,
                     bottom: geometry.top + top + height,
+                    horizontal: None,
                 }),
             ));
         }
+        Ok(())
+    }
+
+    /// Inline speaker icon + horizontal volume bar centered on the bottom row
+    /// of the Music player between the elapsed and total timestamps.
+    fn draw_inline_volume(
+        &mut self,
+        gfx: &Gfx,
+        layers: &VisualCollection,
+        geometry: IslandGeometry,
+    ) -> Result<()> {
+        let Some(volume) = self.status.volume else {
+            return Ok(());
+        };
+        let px = |v| geometry.px(v);
+        let c = &gfx.compositor;
+        let ink = geometry.ink();
+        let percent = self.volume_target.unwrap_or(volume.percent);
+        let glyph = if volume.muted || percent == 0 {
+            '\u{E74F}'
+        } else {
+            '\u{E767}'
+        };
+        let icon = gfx.glyph_brush(&[(glyph, 0.86)], geometry.scale, ink)?;
+        let gap = px(8.0);
+        let bar_w = px(96.0).min((geometry.width - px(160.0)).max(px(48.0)));
+        let total_w = icon.width + gap + bar_w;
+        let start_x = ((geometry.width - total_w) / 2.0).round();
+        let row_mid_y = px(155.0);
+
+        add_visual(
+            c,
+            layers,
+            &icon.brush.cast()?,
+            start_x,
+            row_mid_y - icon.height / 2.0,
+            icon.width,
+            icon.height,
+        )?
+        .SetOpacity(if volume.muted { 0.45 } else { 0.82 })?;
+        self.island_hits.push(geometry.hit(
+            start_x - px(4.0),
+            row_mid_y - px(9.0),
+            icon.width + px(8.0),
+            px(20.0),
+            IslandAction::Mute,
+        ));
+
+        let bar_x = start_x + icon.width + gap;
+        let bar_y = row_mid_y - px(2.0);
+        add_rounded_box(
+            c,
+            layers,
+            bar_x,
+            bar_y,
+            bar_w,
+            px(4.0),
+            px(2.0),
+            geometry.control_fill(),
+            None,
+        )?;
+        let (_, fill) = retained_rounded_box(
+            c,
+            layers,
+            bar_x,
+            bar_y,
+            bar_w,
+            px(4.0),
+            px(2.0),
+            if geometry.light {
+                rgba(40, 48, 58, 225)
+            } else {
+                rgba(244, 246, 250, 240)
+            },
+            None,
+        )?;
+        let mut controls = VolumeControls {
+            fill,
+            value: None,
+            geometry,
+            height: px(4.0),
+            width: bar_w,
+            horizontal: true,
+            position_percent: None,
+            label_percent: percent,
+        };
+        controls.move_to(percent)?;
+        self.volume_controls = Some(controls);
+        self.island_hits.push(geometry.hit(
+            bar_x - px(4.0),
+            row_mid_y - px(9.0),
+            bar_w + px(8.0),
+            px(20.0),
+            IslandAction::Volume(VolumeTrack {
+                center_x: geometry.left + bar_x + bar_w / 2.0,
+                top: geometry.top + bar_y,
+                bottom: geometry.top + bar_y + px(4.0),
+                horizontal: Some(Span {
+                    left: geometry.left + bar_x,
+                    right: geometry.left + bar_x + bar_w,
+                }),
+            }),
+        ));
         Ok(())
     }
 
@@ -4554,7 +5004,18 @@ impl MenuBar {
         let px = |v| geometry.px(v);
         let c = &gfx.compositor;
         let width = (geometry.width - px(52.0)).max(px(1.0));
-        let Some(timeline) = track.timeline else {
+        let timeline = match track.timeline {
+            Some(tl) => {
+                self.last_timeline = Some((track.title.clone(), track.artist.clone(), tl));
+                Some(tl)
+            }
+            None => self
+                .last_timeline
+                .as_ref()
+                .filter(|(title, artist, _)| title == &track.title && artist == &track.artist)
+                .map(|(_, _, tl)| *tl),
+        };
+        let Some(timeline) = timeline else {
             let text = if self.status.volume.is_some() {
                 strings::text().media_no_progress
             } else {
@@ -4574,12 +5035,12 @@ impl MenuBar {
             .SetOpacity(0.55)?;
             return Ok(());
         };
-        if track.seekable() {
+        if timeline.seekable() {
             self.island_hits.push(geometry.hit(
                 px(26.0),
                 px(130.0),
                 width,
-                px(20.0),
+                px(15.0),
                 IslandAction::Seek(Span {
                     left: geometry.left + px(26.0),
                     right: geometry.left + px(26.0) + width,
@@ -4597,6 +5058,10 @@ impl MenuBar {
             geometry.control_fill(),
             None,
         )?;
+        let now = Instant::now();
+        let position = timeline.position_at(now);
+        let filled = (width * (position.as_secs_f64() / timeline.duration.as_secs_f64()) as f32)
+            .clamp(0.0, width);
         let (_, fill) = retained_rounded_box(
             c,
             layers,
@@ -4612,37 +5077,54 @@ impl MenuBar {
             },
             None,
         )?;
-        let label = gfx.text_brush_sized("0:00", geometry.scale, 10.0, false, geometry.ink())?;
+        fill.SetSize(Vector2::new(filled, px(4.0)))?;
+        fill.SetCornerRadius(Vector2::new(px(2.0).min(filled / 2.0), px(2.0)))?;
+        let elapsed_secs = position.as_secs();
+        let total_secs = timeline.duration.as_secs();
+        let elapsed_label = gfx.text_brush_sized(
+            &media_time(elapsed_secs),
+            geometry.scale,
+            10.0,
+            false,
+            geometry.ink(),
+        )?;
+        let total_label = gfx.text_brush_sized(
+            &media_time(total_secs),
+            geometry.scale,
+            10.0,
+            false,
+            geometry.ink(),
+        )?;
         let elapsed = add_visual(
             c,
             layers,
-            &label.brush.cast()?,
+            &elapsed_label.brush.cast()?,
             px(26.0),
             px(148.0),
-            label.width,
-            label.height,
+            elapsed_label.width,
+            elapsed_label.height,
         )?;
         let total = add_visual(
             c,
             layers,
-            &label.brush.cast()?,
-            px(26.0),
+            &total_label.brush.cast()?,
+            px(26.0) + width - total_label.width,
             px(148.0),
-            label.width,
-            label.height,
+            total_label.width,
+            total_label.height,
         )?;
         elapsed.SetOpacity(0.6)?;
         total.SetOpacity(0.6)?;
-        let mut controls = ProgressControls {
+        let controls = ProgressControls {
             fill,
             elapsed,
             total,
             geometry,
             width,
-            elapsed_seconds: None,
-            total_seconds: None,
+            filled_px: filled,
+            elapsed_seconds: Some(elapsed_secs),
+            total_seconds: Some(total_secs),
         };
-        controls.paint(gfx, timeline, Instant::now())?;
         self.progress_controls = Some(controls);
         Ok(())
     }
@@ -4681,6 +5163,97 @@ impl MenuBar {
     /// Whether this bar shows the music popup now.
     fn music_popup_shown(&self) -> bool {
         self.panel == Some(Island::Music) && self.visible && (!self.auto_hide || self.revealed)
+    }
+
+    pub fn press_shelf_drag(&mut self, x: f32, y: f32) -> bool {
+        self.shelf_drag_press = None;
+        let action = self
+            .island_hits
+            .iter()
+            .find(|hit| hit.at(x, y))
+            .map(|hit| hit.action);
+        let paths = match action {
+            Some(IslandAction::ShelfDragItem(index)) => {
+                self.shelf.path_at(index).into_iter().collect::<Vec<_>>()
+            }
+            Some(IslandAction::ShelfDragAll) => self.shelf.existing_paths(),
+            _ => return false,
+        };
+        if paths.is_empty() {
+            return false;
+        }
+        self.shelf_drag_press = Some((x, y, paths));
+        true
+    }
+
+    pub fn take_ready_shelf_drag(&mut self, x: f32, y: f32) -> Option<Vec<String>> {
+        let (ox, oy, _) = self.shelf_drag_press.as_ref()?;
+        let dx = x - *ox;
+        let dy = y - *oy;
+        if dx * dx + dy * dy >= 25.0 {
+            self.shelf_drag_press.take().map(|(_, _, paths)| paths)
+        } else {
+            None
+        }
+    }
+
+    pub fn cancel_shelf_drag(&mut self) {
+        self.shelf_drag_press = None;
+    }
+
+    pub fn shelf_drag_enter(&mut self, gfx: &Gfx, files: Vec<String>) -> Result<DROPEFFECT> {
+        if !self.widgets.island_shelf || files.is_empty() {
+            return Ok(DROPEFFECT_NONE);
+        }
+        self.shelf_drag_files = files;
+        self.shelf_drag_active = true;
+        if self.panel != Some(Island::Shelf) {
+            self.shelf_drag_opened = true;
+            self.panel = Some(Island::Shelf);
+        }
+        self.refresh(gfx)?;
+        Ok(DROPEFFECT_COPY)
+    }
+
+    pub fn shelf_drag_over(&self) -> DROPEFFECT {
+        if self.widgets.island_shelf && self.shelf_drag_active {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        }
+    }
+
+    pub fn shelf_drag_leave(&mut self, gfx: &Gfx) -> Result<()> {
+        if !self.shelf_drag_active {
+            return Ok(());
+        }
+        self.shelf_drag_active = false;
+        self.shelf_drag_files.clear();
+        if self.shelf_drag_opened {
+            self.shelf_drag_opened = false;
+            if self.panel == Some(Island::Shelf) {
+                self.panel = None;
+            }
+        }
+        self.refresh(gfx)
+    }
+
+    pub fn shelf_drop(&mut self, gfx: &Gfx) -> Result<DROPEFFECT> {
+        let files = std::mem::take(&mut self.shelf_drag_files);
+        self.shelf_drag_active = false;
+        self.shelf_drag_opened = false;
+        if !self.widgets.island_shelf || files.is_empty() {
+            self.refresh(gfx)?;
+            return Ok(DROPEFFECT_NONE);
+        }
+        let added = self.shelf.add_paths(&files);
+        if added > 0 {
+            self.shelf_rev = self.shelf_rev.wrapping_add(1);
+        }
+        self.panel = Some(Island::Shelf);
+        self.last_tab = Some(Island::Shelf);
+        self.refresh(gfx)?;
+        Ok(DROPEFFECT_COPY)
     }
 
     pub fn progress_tick(&mut self, gfx: &Gfx) -> Result<()> {
@@ -4739,15 +5312,25 @@ impl MenuBar {
         }) else {
             return Ok(false);
         };
-        let Some(track) = self
+        let Some(mut track) = self
             .look
             .as_ref()
             .and_then(|look| look.track.as_ref())
-            .filter(|track| track.seekable())
             .cloned()
         else {
             return Ok(false);
         };
+        if track.timeline.is_none()
+            && let Some((_, _, tl)) = &self
+                .last_timeline
+                .as_ref()
+                .filter(|(title, artist, _)| title == &track.title && artist == &track.artist)
+        {
+            track.timeline = Some(*tl);
+        }
+        if !track.seekable() {
+            return Ok(false);
+        }
         let Some(fraction) = span.fraction(x) else {
             return Ok(false);
         };
@@ -4827,7 +5410,8 @@ impl MenuBar {
             SetCapture(self.hwnd);
         }
         self.clear_volume_scroll_popup();
-        self.queue_volume(span, y);
+        let coord = if span.horizontal.is_some() { x } else { y };
+        self.queue_volume(span, coord);
         self.paint_volume_preview(gfx)
     }
 
@@ -4844,8 +5428,13 @@ impl MenuBar {
             && look.island_availability().show_tab_bar(Some(current))
         {
             let bar_h = (self.bounds.bottom - self.bounds.top) as f32;
-            let tab_top = bar_h + (PANEL_GAP * look.scale).round();
-            let tab_bottom = tab_top + (TAB_BAR_HEIGHT * look.scale).round();
+            let (tab_top, tab_bottom) = match look.widgets.island_style {
+                IslandStyle::Notch => (0.0, bar_h),
+                IslandStyle::Bubble => {
+                    let top = bar_h + (PANEL_GAP * look.scale).round();
+                    (top, top + (TAB_BAR_HEIGHT * look.scale).round())
+                }
+            };
             if x >= self.panel_span.left
                 && x < self.panel_span.right
                 && y >= tab_top
@@ -4855,6 +5444,7 @@ impl MenuBar {
                     .adjacent_tab(current, if delta < 0 { 1 } else { -1 })
             {
                 self.panel = Some(next);
+                self.last_tab = Some(next);
                 self.refresh(gfx)?;
                 if next == Island::Music && self.mirror.is_none() {
                     self.focus_music();
@@ -4868,19 +5458,20 @@ impl MenuBar {
                 return self.scroll_usage(-f32::from(delta) / 120.0 * 48.0);
             }
         }
-        if !self.scroll_volume {
-            return Ok(false);
-        }
         let in_bar = point.x >= self.bounds.left
             && point.x < self.bounds.right
             && point.y >= self.bounds.top
             && point.y < self.bounds.bottom;
-        let in_volume_panel = self.panel == Some(Island::Volume)
-            && point.y >= self.bounds.bottom
+        let in_panel_body = point.y >= self.bounds.bottom
             && point.y < hit_zones(self.hwnd.0 as isize).panel_bottom
             && x >= self.panel_span.left
             && x < self.panel_span.right;
-        if !in_bar && !in_volume_panel {
+        let in_volume_panel = self.panel == Some(Island::Volume) && in_panel_body;
+        let in_music_panel = self.panel == Some(Island::Music) && in_panel_body;
+        if !in_music_panel && !self.scroll_volume {
+            return Ok(false);
+        }
+        if !in_bar && !in_volume_panel && !in_music_panel {
             return Ok(false);
         }
         let current = self
@@ -4915,7 +5506,7 @@ impl MenuBar {
         {
             source.status.volume = Some(updated);
         }
-        if self.panel != Some(Island::Volume) {
+        if !matches!(self.panel, Some(Island::Volume | Island::Music)) {
             self.volume_scroll_popup = true;
             self.open_volume_panel(gfx)?;
         } else {
@@ -5037,6 +5628,20 @@ impl MenuBar {
         Ok(())
     }
 
+    pub fn release_volume_at(&mut self, point: Option<(f32, f32)>) -> Result<bool> {
+        let coord = point.map(|(x, y)| {
+            if self
+                .volume_drag
+                .is_some_and(|span| span.horizontal.is_some())
+            {
+                x
+            } else {
+                y
+            }
+        });
+        self.release_volume(coord)
+    }
+
     pub fn release_volume(&mut self, y: Option<f32>) -> Result<bool> {
         let Some(span) = self.volume_drag.take() else {
             return Ok(y.is_some() && std::mem::take(&mut self.suppress_volume_release));
@@ -5100,12 +5705,17 @@ fn primary_button_pressed() -> bool {
     }
 }
 
-fn volume_percent(span: VolumeTrack, y: f32) -> u8 {
+fn volume_percent(span: VolumeTrack, coord: f32) -> u8 {
+    if let Some(horizontal) = span.horizontal {
+        return horizontal
+            .fraction(coord)
+            .map_or(0, |f| (f * 100.0).round() as u8);
+    }
     let height = span.bottom - span.top;
-    if height <= 0.0 || !y.is_finite() {
+    if height <= 0.0 || !coord.is_finite() {
         return 0;
     }
-    (((span.bottom - y) / height).clamp(0.0, 1.0) * 100.0).round() as u8
+    (((span.bottom - coord) / height).clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
 /// The volume capsule centred under the speaker icon at `center`, kept on
@@ -5176,6 +5786,7 @@ fn island_geometry(span: Span, top: f32, look: &Look) -> IslandGeometry {
     IslandGeometry::from_parts(span, top, look.scale, look.light)
 }
 
+#[cfg(test)]
 fn available_panel(open: Option<Island>, music: bool, usage: bool, volume: bool) -> Option<Island> {
     IslandAvailability {
         music,
@@ -5571,6 +6182,12 @@ impl Drop for MenuBar {
             AUDIO_TICK_PENDING.store(false, Ordering::Relaxed);
         }
         // SAFETY: Our own window, destroyed once.
+        if self.mirror.is_none() {
+            // SAFETY: Revokes the `IDropTarget` registered in `MenuBar::new`.
+            unsafe {
+                let _ = RevokeDragDrop(self.hwnd);
+            }
+        }
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }

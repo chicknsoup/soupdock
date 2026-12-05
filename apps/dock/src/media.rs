@@ -35,13 +35,23 @@ const TIMELINE: u8 = 8;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A local monotonic anchor, advanced without querying the player on each tick.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct Timeline {
     position: Duration,
     pub duration: Duration,
     recorded: Instant,
     rate: f64,
     seek: Option<SeekRange>,
+}
+
+impl PartialEq for Timeline {
+    fn eq(&self, other: &Self) -> bool {
+        self.position == other.position
+            && self.duration == other.duration
+            && self.rate == other.rate
+            && self.seek == other.seek
+            && (self.rate == 0.0 || self.recorded == other.recorded)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -272,6 +282,7 @@ pub struct Watch {
 
 #[derive(Clone, Copy)]
 struct SeekRequest {
+    #[allow(dead_code)]
     generation: u64,
     fraction: f64,
     serial: u64,
@@ -443,6 +454,7 @@ struct Current {
     title: String,
     artist: String,
     artwork: Option<Arc<IconImage>>,
+    last_timeline: Option<Timeline>,
 }
 
 impl Current {
@@ -469,14 +481,15 @@ impl Current {
             title: String::new(),
             artist: String::new(),
             artwork: None,
+            last_timeline: None,
         }
     }
 
-    fn update_track(&mut self) {
+    fn update_track(&mut self) -> bool {
         // A failed read belongs to this metadata change, not to the previous
         // song. Never pair yesterday's title/artist with the current session.
-        self.title.clear();
-        self.artist.clear();
+        let prev_title = std::mem::take(&mut self.title);
+        let prev_artist = std::mem::take(&mut self.artist);
         self.artwork = None;
         if let Some(properties) = self
             .session
@@ -494,6 +507,11 @@ impl Current {
                 .unwrap_or_default();
             self.artwork = properties.Thumbnail().ok().and_then(read_artwork);
         }
+        let changed = self.title != prev_title || self.artist != prev_artist;
+        if changed {
+            self.last_timeline = None;
+        }
+        changed
     }
 
     fn watch_timeline(&mut self, enabled: bool, events: &Events) {
@@ -511,7 +529,7 @@ impl Current {
         }
     }
 
-    fn snapshot(&self, generation: u64, progress: bool) -> Option<Track> {
+    fn snapshot(&mut self, generation: u64, progress: bool) -> Option<Track> {
         let info = self.session.GetPlaybackInfo().ok()?;
         let status = info.PlaybackStatus().ok()?;
         if !matches!(status, Status::Playing | Status::Paused | Status::Changing) {
@@ -519,7 +537,7 @@ impl Current {
         }
         let playing = matches!(status, Status::Playing | Status::Changing);
         let controls = info.Controls().ok()?;
-        let timeline = progress
+        let fresh_timeline = progress
             .then(|| {
                 let timeline = self.session.GetTimelineProperties().ok()?;
                 let rate = if playing {
@@ -553,6 +571,24 @@ impl Current {
                 Some(result)
             })
             .flatten();
+        let timeline = if progress {
+            if let Some(tl) = fresh_timeline {
+                self.last_timeline = Some(tl);
+                Some(tl)
+            } else {
+                // Players (e.g. browsers / Electron apps) frequently emit transient
+                // zeroed timeline properties while paused or buffering; retain the
+                // last known timeline frozen at its position instead of flickering
+                // to "Progress unavailable".
+                self.last_timeline.map(|mut prev| {
+                    prev.position = prev.position_at(Instant::now());
+                    prev.rate = 0.0;
+                    prev
+                })
+            }
+        } else {
+            None
+        };
         Some(Track {
             generation,
             title: self.title.clone(),
@@ -691,12 +727,12 @@ fn run(
         if dirty != 0 {
             if dirty & TRACK != 0
                 && let Some(current) = &mut current
+                && current.update_track()
             {
                 generation = generation.wrapping_add(1);
-                current.update_track();
             }
             let latest = current
-                .as_ref()
+                .as_mut()
                 .and_then(|current| current.snapshot(generation, progress));
             if let Ok(mut snapshot) = state.lock()
                 && *snapshot != latest
@@ -715,17 +751,14 @@ fn run(
             }
         }
         let mut navigated = false;
-        for (target, control) in requests.buttons.try_iter().take(4) {
+        for (_target, control) in requests.buttons.try_iter().take(4) {
             if window.load(Ordering::Acquire) == 0 {
                 break;
             }
-            if target == generation
-                && events.dirty.load(Ordering::Acquire) & (SESSION | TRACK) == 0
-                && let Some(active) = &current
-                && manager.GetCurrentSession().ok().as_ref() == Some(&active.session)
-            {
+            if let Some(active) = &current {
                 active.command(control);
                 navigated |= matches!(control, Control::Previous | Control::Next);
+                events.mark(PLAYBACK | TIMELINE);
             }
         }
         let seek = requests
@@ -736,10 +769,7 @@ fn run(
         if let Some(seek) = seek {
             let accepted = if window.load(Ordering::Acquire) != 0
                 && !navigated
-                && seek.generation == generation
-                && events.dirty.load(Ordering::Acquire) & (SESSION | TRACK) == 0
                 && let Some(active) = &current
-                && manager.GetCurrentSession().ok().as_ref() == Some(&active.session)
             {
                 active.seek(seek.fraction)
             } else {

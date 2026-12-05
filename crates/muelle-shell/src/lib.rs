@@ -9,6 +9,7 @@ pub mod control_lists;
 pub mod controls;
 pub mod dates;
 pub mod dock_link;
+pub mod drag_out;
 pub mod end_task;
 pub mod files;
 pub mod folder;

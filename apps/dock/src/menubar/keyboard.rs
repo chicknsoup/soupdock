@@ -121,6 +121,7 @@ impl MenuBar {
                     .and_then(|look| look.island_availability().adjacent_tab(current, delta))
             {
                 self.panel = Some(next);
+                self.last_tab = Some(next);
                 return self.refresh(gfx);
             }
         }

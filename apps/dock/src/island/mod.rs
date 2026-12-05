@@ -2,6 +2,7 @@
 //! and panel modules (`music`, `usage`, and upcoming `shelf`, `timer`, `clipboard`).
 
 pub mod music;
+pub mod shelf;
 pub mod usage;
 
 use anyhow::Result;
@@ -30,6 +31,7 @@ pub(crate) const IDLE_BUBBLE_WIDTH: f32 = 44.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IslandTab {
     Music,
+    Shelf,
     Usage,
     /// The volume slider under the speaker icon (issue #55): not opened
     /// from the island, so it has no trigger or tab there.
@@ -41,8 +43,18 @@ impl IslandTab {
         let text = strings::text();
         match self {
             Self::Music => text.media_title,
+            Self::Shelf => "Shelf",
             Self::Usage => text.usage_title,
             Self::Volume => "",
+        }
+    }
+
+    pub(crate) fn glyph(self) -> char {
+        match self {
+            Self::Music => '\u{E8D6}', // Music note
+            Self::Shelf => '\u{E8B7}', // Folder / Shelf
+            Self::Usage => '\u{E9D9}', // Analytics / AI usage
+            Self::Volume => '\u{E767}',
         }
     }
 }
@@ -91,6 +103,9 @@ impl IslandAvailability {
         if self.music {
             tabs.push(IslandTab::Music);
         }
+        if self.shelf {
+            tabs.push(IslandTab::Shelf);
+        }
         if self.usage {
             tabs.push(IslandTab::Usage);
         }
@@ -99,7 +114,10 @@ impl IslandAvailability {
 
     /// True when the expanded panel should render the multi-tab switcher strip.
     pub(crate) fn show_tab_bar(self, open: Option<IslandTab>) -> bool {
-        matches!(open, Some(IslandTab::Music | IslandTab::Usage)) && self.expanded_tabs().len() > 1
+        matches!(
+            open,
+            Some(IslandTab::Music | IslandTab::Shelf | IslandTab::Usage)
+        ) && self.expanded_tabs().len() > 1
     }
 
     /// Returns the next (`delta > 0`) or previous (`delta < 0`) available tab, wrapping around.
@@ -144,6 +162,7 @@ impl IslandAvailability {
     pub(crate) fn validate_open(self, open: Option<IslandTab>) -> Option<IslandTab> {
         open.filter(|tab| match tab {
             IslandTab::Music => self.music,
+            IslandTab::Shelf => self.shelf,
             IslandTab::Usage => self.usage,
             IslandTab::Volume => self.volume,
         })
@@ -172,6 +191,7 @@ pub(crate) struct VolumeTrack {
     pub center_x: f32,
     pub top: f32,
     pub bottom: f32,
+    pub horizontal: Option<Span>,
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +204,11 @@ pub(crate) enum IslandAction {
     Mute,
     Refresh,
     ScrollUsage(i8),
+    ShelfDragItem(usize),
+    ShelfDragAll,
+    ShelfRemove(usize),
+    ShelfClear,
+    ShelfPage(i8),
 }
 
 #[derive(Clone, Copy)]
@@ -355,6 +380,76 @@ pub(crate) fn draw_tab_bar(
     }
 
     Ok(px(TAB_BAR_HEIGHT))
+}
+
+/// Draws the NotchPixel-style centered monochrome icon tab strip inside the top
+/// `bar_height` region (`y = 0..bar_height`) of the unified expanded Notch.
+/// Clicking an inactive icon switches tabs; clicking the active icon collapses the Notch.
+pub(crate) fn draw_notch_tab_bar(
+    gfx: &Gfx,
+    layers: &VisualCollection,
+    geometry: IslandGeometry,
+    bar_height: f32,
+    active: IslandTab,
+    tabs: &[IslandTab],
+    hits: &mut Vec<IslandHit>,
+) -> Result<()> {
+    if tabs.is_empty() {
+        return Ok(());
+    }
+    let c = &gfx.compositor;
+    let px = |v: f32| geometry.px(v);
+    let ink = geometry.ink();
+    let item_w = px(32.0);
+    let gap = px(6.0);
+    let total_w = item_w * tabs.len() as f32 + gap * tabs.len().saturating_sub(1) as f32;
+    let mut x = ((geometry.width - total_w) / 2.0).round();
+
+    for &tab in tabs {
+        let is_active = tab == active;
+        let icon = gfx.glyph_brush(&[(tab.glyph(), 1.0)], geometry.scale * 0.92, ink)?;
+        let icon_y = ((bar_height - icon.height) / 2.0 - px(1.0)).max(px(2.0));
+        add_visual(
+            c,
+            layers,
+            &icon.brush.cast()?,
+            x + (item_w - icon.width) / 2.0,
+            icon_y,
+            icon.width,
+            icon.height,
+        )?
+        .SetOpacity(if is_active { 0.98 } else { 0.45 })?;
+
+        if is_active {
+            let dot = px(3.0).max(2.0);
+            let dot_color = if geometry.light {
+                rgba(27, 34, 45, 235)
+            } else {
+                rgba(255, 255, 255, 240)
+            };
+            add_rounded_box(
+                c,
+                layers,
+                x + (item_w - dot) / 2.0,
+                bar_height - dot - px(2.0),
+                dot,
+                dot,
+                dot / 2.0,
+                dot_color,
+                None,
+            )?;
+        }
+
+        let action = if is_active {
+            IslandAction::Toggle(tab)
+        } else {
+            IslandAction::SwitchTab(tab)
+        };
+        hits.push(geometry.hit(x, 0.0, item_w, bar_height, action));
+        x += item_w + gap;
+    }
+
+    Ok(())
 }
 
 /// Draws a subtle resting indicator inside the always-visible idle pill when no

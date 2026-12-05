@@ -9,7 +9,10 @@ use anyhow::Result;
 use muelle_shell::{apps_catalog, launcher, power, taskbar, tracker};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
-    System::{Ole::DROPEFFECT, Threading::GetCurrentThreadId},
+    System::{
+        Ole::{DROPEFFECT, DROPEFFECT_NONE},
+        Threading::GetCurrentThreadId,
+    },
     UI::{
         Accessibility::HWINEVENTHOOK,
         Input::KeyboardAndMouse::{
@@ -470,6 +473,7 @@ pub fn menu_bar_slider_press(x: f32, y: f32) {
     with_app("volumen", |app| {
         if let Some(bar) = &mut app.menubar
             && !bar.press_progress(&app.gfx, x, y)?
+            && !bar.press_shelf_drag(x, y)
         {
             bar.press_volume(&app.gfx, x, y)?;
         }
@@ -494,8 +498,9 @@ pub fn menu_bar_volume_popup_timeout() {
 pub fn menu_bar_slider_release(point: Option<(f32, f32)>) -> bool {
     with_app_value("control multimedia", |app| match &mut app.menubar {
         Some(bar) => {
+            bar.cancel_shelf_drag();
             let seek = bar.release_progress(point.map(|point| point.0));
-            let volume = bar.release_volume(point.map(|point| point.1))?;
+            let volume = bar.release_volume_at(point)?;
             if seek {
                 bar.progress_tick(&app.gfx)?;
             }
@@ -727,10 +732,46 @@ pub fn menu_bar_finish_hide(completed_epoch: Option<usize>) {
 }
 
 pub fn menu_bar_pointer_moved(x: f32, y: f32) {
-    with_app("barra superior", |app| match &mut app.menubar {
-        Some(bar) => bar.pointer_moved(&app.gfx, x, y),
+    let drag_paths = with_app_value("barra superior", |app| match &mut app.menubar {
+        Some(bar) => {
+            bar.pointer_moved(&app.gfx, x, y)?;
+            Ok(bar.take_ready_shelf_drag(x, y))
+        }
+        None => Ok(None),
+    });
+    if let Some(paths) = drag_paths {
+        // Run `DoDragDrop` strictly outside `App`'s `RefCell` borrow because OLE
+        // pumps a nested modal message loop while dragging.
+        let _ = muelle_shell::drag_out::start_file_drag(&paths);
+    }
+}
+
+pub fn menu_bar_shelf_drag_enter(files: Vec<String>) -> DROPEFFECT {
+    with_app_value("estante de archivos", |app| match &mut app.menubar {
+        Some(bar) => bar.shelf_drag_enter(&app.gfx, files),
+        None => Ok(DROPEFFECT_NONE),
+    })
+}
+
+pub fn menu_bar_shelf_drag_over() -> DROPEFFECT {
+    with_app_value("estante de archivos", |app| match &mut app.menubar {
+        Some(bar) => Ok(bar.shelf_drag_over()),
+        None => Ok(DROPEFFECT_NONE),
+    })
+}
+
+pub fn menu_bar_shelf_drag_leave() {
+    with_app("estante de archivos", |app| match &mut app.menubar {
+        Some(bar) => bar.shelf_drag_leave(&app.gfx),
         None => Ok(()),
     });
+}
+
+pub fn menu_bar_shelf_drop() -> DROPEFFECT {
+    with_app_value("estante de archivos", |app| match &mut app.menubar {
+        Some(bar) => bar.shelf_drop(&app.gfx),
+        None => Ok(DROPEFFECT_NONE),
+    })
 }
 
 pub fn menu_bar_dismiss_island() {

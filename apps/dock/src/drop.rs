@@ -19,6 +19,49 @@ use crate::app;
 #[implement(IDropTarget)]
 pub struct DropTarget;
 
+#[implement(IDropTarget)]
+pub struct ShelfDropTarget;
+
+impl IDropTarget_Impl for ShelfDropTarget_Impl {
+    fn DragEnter(
+        &self,
+        data: Ref<IDataObject>,
+        _keys: MODIFIERKEYS_FLAGS,
+        _point: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        let files = data.ok().map(dropped_files).unwrap_or_default();
+        answer(effect, app::menu_bar_shelf_drag_enter(files));
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        _keys: MODIFIERKEYS_FLAGS,
+        _point: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        answer(effect, app::menu_bar_shelf_drag_over());
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> Result<()> {
+        app::menu_bar_shelf_drag_leave();
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        _data: Ref<IDataObject>,
+        _keys: MODIFIERKEYS_FLAGS,
+        _point: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        answer(effect, app::menu_bar_shelf_drop());
+        Ok(())
+    }
+}
+
 /// Writes the chosen effect, limited to those the drag source allows.
 fn answer(effect: *mut DROPEFFECT, chosen: DROPEFFECT) {
     if effect.is_null() {
