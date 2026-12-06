@@ -27,8 +27,7 @@ use super::host::{DisplayInfo, HostWindow};
 
 struct MonitorVisual {
     _target: DesktopWindowTarget,
-    visual: SpriteVisual,
-    paused: bool,
+    _visual: SpriteVisual,
 }
 
 /// Single hardware-decoded video stream bound directly to DirectComposition
@@ -37,7 +36,8 @@ pub struct VideoEngine {
     _compositor: Compositor,
     _surface: MediaPlayerSurface,
     player: MediaPlayer,
-    monitors: Vec<MonitorVisual>,
+    _monitors: Vec<MonitorVisual>,
+    first_frame_ready: bool,
     failed: Arc<AtomicBool>,
     playing: bool,
 }
@@ -57,6 +57,7 @@ impl VideoEngine {
         let max_h = displays.iter().map(|d| d.height()).max().unwrap_or(1080) as f32;
 
         let player = MediaPlayer::new().context("MediaPlayer::new failed")?;
+        player.SetAutoPlay(true)?;
         player.SetIsLoopingEnabled(true)?;
         player.SetIsMuted(mute)?;
         player.SetVolume((volume_pct.min(100) as f64) / 100.0)?;
@@ -71,6 +72,14 @@ impl VideoEngine {
             fail_flag.store(true, Ordering::Release);
             Ok(())
         }))?;
+        player.MediaOpened(&TypedEventHandler::new(
+            move |sender: windows::core::Ref<'_, MediaPlayer>, _| {
+                if let Some(mp) = sender.as_ref() {
+                    let _ = mp.Play();
+                }
+                Ok(())
+            },
+        ))?;
 
         let surface = player
             .GetSurface(&compositor)
@@ -80,16 +89,19 @@ impl VideoEngine {
         brush.SetStretch(CompositionStretch::UniformToFill)?;
 
         let mut monitors = Vec::with_capacity(windows.len());
-        for win in windows {
+        for (win, disp) in windows.iter().zip(displays.iter()) {
             let target = unsafe { create_target(&interop, win.hwnd)? };
             let visual = compositor.CreateSpriteVisual()?;
+            visual.SetSize(Vector2 {
+                X: disp.width() as f32,
+                Y: disp.height() as f32,
+            })?;
             visual.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             visual.SetBrush(&brush)?;
             target.SetRoot(&visual)?;
             monitors.push(MonitorVisual {
                 _target: target,
-                visual,
-                paused: false,
+                _visual: visual,
             });
         }
 
@@ -104,7 +116,8 @@ impl VideoEngine {
             _compositor: compositor,
             _surface: surface,
             player,
-            monitors,
+            _monitors: monitors,
+            first_frame_ready: false,
             failed,
             playing: true,
         })
@@ -115,23 +128,31 @@ impl VideoEngine {
         let _ = self.player.SetVolume((volume_pct.min(100) as f64) / 100.0);
     }
 
-    /// Updates per-monitor visibility (so DWM skips occluded displays) and
-    /// pauses the hardware video decoder completely when every display is paused.
+    /// Keeps every monitor's `SpriteVisual` visible (so the top Menu Bar and
+    /// bottom Dock glass backdrops always sample the live wallpaper's frozen
+    /// frame instead of flashing back to the static Windows wallpaper), and
+    /// pauses the hardware video decoder whenever every display is covered —
+    /// only after at least one real video frame has been decoded so the surface
+    /// is never stuck black on startup.
     pub fn apply_pause_states(&mut self, states: &[bool]) {
         if self.failed.load(Ordering::Acquire) {
             return;
         }
-        let mut any_active = false;
-        for (idx, mon) in self.monitors.iter_mut().enumerate() {
-            let paused = states.get(idx).copied().unwrap_or(false);
-            if !paused {
-                any_active = true;
+        if !self.first_frame_ready {
+            // `Duration` is in 100ns ticks; > 1_000_000 (100ms) guarantees the
+            // GPU decoder has presented at least one real frame to the surface.
+            let pos_100ns = self
+                .player
+                .PlaybackSession()
+                .and_then(|s| s.Position())
+                .map(|t| t.Duration)
+                .unwrap_or(0);
+            if pos_100ns < 1_000_000 {
+                return;
             }
-            if mon.paused != paused {
-                mon.paused = paused;
-                let _ = mon.visual.SetIsVisible(!paused);
-            }
+            self.first_frame_ready = true;
         }
+        let any_active = states.iter().any(|&paused| !paused);
         if self.playing != any_active {
             self.playing = any_active;
             if any_active {
@@ -154,7 +175,10 @@ unsafe fn create_target(
     interop: &ICompositorDesktopInterop,
     hwnd: HWND,
 ) -> windows::core::Result<DesktopWindowTarget> {
-    unsafe { interop.CreateDesktopWindowTarget(hwnd, false) }
+    // `isTopmost = true` places the DirectComposition visual tree ABOVE the
+    // HWND's GDI redirection bitmap (passing `false` hides the video behind
+    // the opaque black redirection surface).
+    unsafe { interop.CreateDesktopWindowTarget(hwnd, true) }
 }
 
 fn path_to_file_uri(path: &str) -> String {

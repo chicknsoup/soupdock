@@ -183,7 +183,8 @@ enum EngineRuntime {
     Shader {
         d3d: D3dDevice,
         shader: ShaderEngine,
-        surfaces: Vec<(SwapChainSurface, bool)>,
+        /// `(surface, paused, rendered_once)` per monitor.
+        surfaces: Vec<(SwapChainSurface, bool, bool)>,
     },
     Video {
         video: VideoEngine,
@@ -216,7 +217,7 @@ impl ActiveRuntime {
                 let mut surfaces = Vec::with_capacity(displays.len());
                 for (win, &disp) in windows.iter().zip(displays.iter()) {
                     let surface = d3d.create_swapchain(win.hwnd, disp.width(), disp.height())?;
-                    surfaces.push((surface, false));
+                    surfaces.push((surface, false, false));
                 }
                 EngineRuntime::Shader {
                     d3d,
@@ -356,7 +357,7 @@ fn worker_main(
             let states = evaluate_pause_states(&rt.displays, &config);
             match &mut rt.engine {
                 EngineRuntime::Shader { surfaces, .. } => {
-                    for (idx, (_, paused)) in surfaces.iter_mut().enumerate() {
+                    for (idx, (_, paused, _)) in surfaces.iter_mut().enumerate() {
                         *paused = states.get(idx).copied().unwrap_or(false);
                     }
                 }
@@ -385,10 +386,13 @@ fn worker_main(
                 shader,
                 surfaces,
             } => {
-                let any_active = surfaces.iter().any(|(_, paused)| !*paused);
-                if any_active {
+                let any_active = surfaces.iter().any(|(_, paused, _)| !*paused);
+                let any_unrendered = surfaces.iter().any(|(_, _, rendered)| !*rendered);
+                if any_active || any_unrendered {
                     let speed = (config.shader_speed as f32) / 100.0;
-                    shader_time += dt * speed;
+                    if any_active {
+                        shader_time += dt * speed;
+                    }
 
                     let target_audio = if config.audio_reactive {
                         telemetry.audio_peak().powf(0.75)
@@ -410,8 +414,8 @@ fn worker_main(
                         ([0.0, 0.0, 0.0], 0.0)
                     };
 
-                    for (surface, paused) in surfaces.iter() {
-                        if *paused {
+                    for (surface, paused, rendered) in surfaces.iter_mut() {
+                        if *paused && *rendered {
                             continue;
                         }
                         let params = ShaderParams {
@@ -421,7 +425,12 @@ fn worker_main(
                             accent_rgb,
                             has_accent,
                         };
-                        let _ = shader.render(&d3d.context, surface, config.shader_preset, params);
+                        if shader
+                            .render(&d3d.context, surface, config.shader_preset, params)
+                            .is_ok()
+                        {
+                            *rendered = true;
+                        }
                     }
                 }
 
