@@ -7775,6 +7775,7 @@ mod island_tests {
             center_x: 200.0,
             top: 100.0,
             bottom: 300.0,
+            horizontal: None,
         };
         for (y, expected) in [
             (-100.0, 100),
@@ -8046,6 +8047,7 @@ mod island_tests {
             center_x: 200.0,
             top: 100.0,
             bottom: 300.0,
+            horizontal: None,
         };
         bar.volume_drag = Some(span); // No SetCapture in a test.
         bar.queue_volume(span, 260.0);
@@ -8075,11 +8077,9 @@ mod island_tests {
             (controls.fill.Offset()?.Y + controls.fill.Size()?.Y - controls.height).abs() < 0.01,
             "fill stays attached to the bottom"
         );
-        let label = controls.value.Size()?;
-        assert!(
-            (controls.value.Offset()?.X + label.X / 2.0 - controls.geometry.width / 2.0).abs()
-                < 0.01
-        );
+        let value = controls.value.as_ref().context("volume label visual")?;
+        let label = value.Size()?;
+        assert!((value.Offset()?.X + label.X / 2.0 - controls.geometry.width / 2.0).abs() < 0.01);
         // An endpoint acknowledgement must not drag the fill backwards while
         // a newer pointer target is still waiting for its coalesced write.
         bar.apply_volume_reading(

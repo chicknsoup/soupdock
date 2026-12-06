@@ -16,8 +16,9 @@ use windows::Win32::{
     UI::{
         Accessibility::HWINEVENTHOOK,
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetCapture, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_D,
-            VK_DOWN, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_RCONTROL,
+            GetAsyncKeyState, GetCapture, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
+            KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL,
+            VK_D, VK_DOWN, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_RCONTROL,
             VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, keybd_event,
         },
         WindowsAndMessaging::{
@@ -1959,17 +1960,16 @@ pub(super) unsafe extern "system" fn low_level_keyboard_proc(
                 WinKeyAction::Pass => {}
                 WinKeyAction::Swallow => return LRESULT(1),
                 WinKeyAction::MaskAndPass => {
-                    // SAFETY: Synthetic unassigned VK (0xE8) suppresses the native Start Menu.
-                    unsafe {
-                        keybd_event(VK_MASK, 0, KEYBD_EVENT_FLAGS(0), 0);
-                        keybd_event(VK_MASK, 0, KEYEVENTF_KEYUP, 0);
-                    }
+                    // Atomically inject VK_MASK down/up strictly BEFORE releasing Win,
+                    // and swallow the physical Win-up so win32k can never race and
+                    // open the native Start Menu.
+                    send_masked_win_up(kb.vkCode as u16);
+                    return LRESULT(1);
                 }
                 WinKeyAction::MaskAndToggleStart => {
-                    // SAFETY: Synthetic unassigned VK (0xE8) suppresses the native Start Menu.
+                    send_masked_win_up(kb.vkCode as u16);
+                    // SAFETY: Notifies our dock UI thread to toggle the custom Start Menu.
                     unsafe {
-                        keybd_event(VK_MASK, 0, KEYBD_EVENT_FLAGS(0), 0);
-                        keybd_event(VK_MASK, 0, KEYEVENTF_KEYUP, 0);
                         let _ = PostMessageW(
                             Some(main_window()),
                             START_MENU_TOGGLE,
@@ -1977,6 +1977,7 @@ pub(super) unsafe extern "system" fn low_level_keyboard_proc(
                             LPARAM(0),
                         );
                     }
+                    return LRESULT(1);
                 }
                 WinKeyAction::TriggerWinD => {
                     // SAFETY: Suppress Start Menu on Win release and notify UI thread.
@@ -2031,6 +2032,32 @@ pub(super) unsafe extern "system" fn low_level_keyboard_proc(
     }
     // SAFETY: Standard forwarding to the next hook in the chain.
     unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+/// Atomically emits `[VK_MASK down, VK_MASK up, win_vk up]` via a single
+/// `SendInput` batch so `win32k` is guaranteed to see the mask key strictly
+/// before `Win` key-up (eliminating the race where Windows pops up its native
+/// Start Menu).
+fn send_masked_win_up(win_vk: u16) {
+    let key_input = |vk: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = [
+        key_input(u16::from(VK_MASK), KEYBD_EVENT_FLAGS(0)),
+        key_input(u16::from(VK_MASK), KEYEVENTF_KEYUP),
+        key_input(win_vk, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    // SAFETY: `inputs` is a valid stack array of `INPUT` structs.
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
 }
 
 pub(super) unsafe extern "system" fn wndproc(

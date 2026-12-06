@@ -12,7 +12,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+        mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -20,11 +20,18 @@ use std::{
 
 use muelle_config::{LiveWallpaperConfig, LiveWallpaperDisplays, LiveWallpaperMode};
 use windows::Win32::{
-    System::WinRT::{
-        CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
-        DispatcherQueueOptions,
+    Foundation::{CloseHandle, HANDLE},
+    System::{
+        Threading::{CreateEventW, INFINITE, SetEvent},
+        WinRT::{
+            CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+            DispatcherQueueOptions,
+        },
     },
-    UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage},
+    UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+        TranslateMessage,
+    },
 };
 
 use self::{
@@ -91,6 +98,7 @@ impl SharedTelemetry {
 /// Main handle held by SoupDock's `App`.
 pub struct LiveWallpaper {
     tx: Sender<Command>,
+    wake_event: isize,
     telemetry: Arc<SharedTelemetry>,
     thread: Option<JoinHandle<()>>,
     config: LiveWallpaperConfig,
@@ -99,20 +107,39 @@ pub struct LiveWallpaper {
 impl LiveWallpaper {
     pub fn new(initial: LiveWallpaperConfig) -> Self {
         let (tx, rx) = mpsc::channel();
+        // Auto-reset Win32 event to wake `MsgWaitForMultipleObjects` immediately
+        // whenever a command is sent, while still pumping Win32 messages with 0ms lag.
+        // SAFETY: Standard Win32 event creation; closed in `Drop` after thread join.
+        let wake_event = unsafe {
+            CreateEventW(None, false, false, None)
+                .map(|h| h.0 as isize)
+                .unwrap_or(0)
+        };
         let telemetry = Arc::new(SharedTelemetry::new());
         let worker_telemetry = Arc::clone(&telemetry);
         let initial_clone = initial.clone();
 
         let thread = thread::Builder::new()
             .name("soupdock-live-wallpaper".into())
-            .spawn(move || worker_main(initial_clone, rx, worker_telemetry))
+            .spawn(move || worker_main(initial_clone, rx, wake_event, worker_telemetry))
             .ok();
 
         Self {
             tx,
+            wake_event,
             telemetry,
             thread,
             config: initial,
+        }
+    }
+
+    fn send(&self, cmd: Command) {
+        let _ = self.tx.send(cmd);
+        if self.wake_event != 0 {
+            // SAFETY: `wake_event` stays valid until `LiveWallpaper::drop` joins the worker.
+            unsafe {
+                let _ = SetEvent(HANDLE(self.wake_event as *mut _));
+            }
         }
     }
 
@@ -121,11 +148,11 @@ impl LiveWallpaper {
             return;
         }
         self.config = config.clone();
-        let _ = self.tx.send(Command::Configure(config));
+        self.send(Command::Configure(config));
     }
 
     pub fn on_display_change(&self) {
-        let _ = self.tx.send(Command::DisplayChanged);
+        self.send(Command::DisplayChanged);
     }
 
     pub fn set_audio_peak(&self, peak: f32) {
@@ -139,9 +166,15 @@ impl LiveWallpaper {
 
 impl Drop for LiveWallpaper {
     fn drop(&mut self) {
-        let _ = self.tx.send(Command::Stop);
+        self.send(Command::Stop);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+        if self.wake_event != 0 {
+            // SAFETY: Worker thread has exited; safe to close event handle.
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.wake_event as *mut _));
+            }
         }
     }
 }
@@ -227,6 +260,7 @@ impl ActiveRuntime {
 fn worker_main(
     mut config: LiveWallpaperConfig,
     rx: Receiver<Command>,
+    wake_event: isize,
     telemetry: Arc<SharedTelemetry>,
 ) {
     // Initialize STA COM + WinRT DispatcherQueue for DirectComposition (`Compositor`).
@@ -252,7 +286,11 @@ fn worker_main(
         let mut should_stop = false;
 
         if !config.is_active() && runtime.is_none() {
-            match rx.recv() {
+            wait_for_event_or_msg(wake_event, INFINITE);
+            pump_messages();
+        }
+        loop {
+            match rx.try_recv() {
                 Ok(cmd) => {
                     handle_cmd(
                         cmd,
@@ -261,29 +299,14 @@ fn worker_main(
                         &mut needs_rebuild,
                         &mut should_stop,
                     );
-                }
-                Err(_) => break,
-            }
-        } else {
-            loop {
-                match rx.try_recv() {
-                    Ok(cmd) => {
-                        handle_cmd(
-                            cmd,
-                            &mut config,
-                            &mut runtime,
-                            &mut needs_rebuild,
-                            &mut should_stop,
-                        );
-                        if should_stop {
-                            break;
-                        }
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        should_stop = true;
+                    if should_stop {
                         break;
                     }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    should_stop = true;
+                    break;
                 }
             }
         }
@@ -308,19 +331,8 @@ fn worker_main(
                 }
                 Err(err) => {
                     eprintln!("soupdock: live wallpaper init failed: {err:#}");
-                    if wait_or_cmd(
-                        &rx,
-                        Duration::from_millis(500),
-                        &mut config,
-                        &mut runtime,
-                        &mut needs_rebuild,
-                        &mut should_stop,
-                    ) || should_stop
-                    {
-                        if should_stop {
-                            break;
-                        }
-                    }
+                    wait_for_event_or_msg(wake_event, 500);
+                    pump_messages();
                 }
             }
             needs_rebuild = false;
@@ -363,18 +375,10 @@ fn worker_main(
         match &mut rt.engine {
             EngineRuntime::Video { .. } => {
                 // DirectComposition + GPU Video Decode handles all rendering at ~0% CPU.
-                // Sleep deeply while staying responsive to config/display/stop commands.
-                wait_or_cmd(
-                    &rx,
-                    Duration::from_millis(250),
-                    &mut config,
-                    &mut runtime,
-                    &mut needs_rebuild,
-                    &mut should_stop,
-                );
-                if should_stop {
-                    break;
-                }
+                // Wait alertably for Win32 messages OR commands so our HWND queue never
+                // stalls (preventing the Windows busy/loading cursor on the desktop).
+                wait_for_event_or_msg(wake_event, 250);
+                pump_messages();
             }
             EngineRuntime::Shader {
                 d3d,
@@ -428,7 +432,11 @@ fn worker_main(
                 };
                 let elapsed = Instant::now().saturating_duration_since(now);
                 if let Some(remaining) = frame_budget.checked_sub(elapsed) {
-                    thread::sleep(remaining);
+                    let ms = remaining.as_millis().min(u128::from(u32::MAX)) as u32;
+                    if ms > 0 {
+                        wait_for_event_or_msg(wake_event, ms);
+                        pump_messages();
+                    }
                 }
             }
         }
@@ -437,23 +445,14 @@ fn worker_main(
     drop(runtime);
 }
 
-fn wait_or_cmd(
-    rx: &Receiver<Command>,
-    timeout: Duration,
-    config: &mut LiveWallpaperConfig,
-    runtime: &mut Option<ActiveRuntime>,
-    needs_rebuild: &mut bool,
-    should_stop: &mut bool,
-) -> bool {
-    match rx.recv_timeout(timeout) {
-        Ok(cmd) => {
-            handle_cmd(cmd, config, runtime, needs_rebuild, should_stop);
-            true
-        }
-        Err(RecvTimeoutError::Timeout) => false,
-        Err(RecvTimeoutError::Disconnected) => {
-            *should_stop = true;
-            true
+fn wait_for_event_or_msg(wake_event: isize, timeout_ms: u32) {
+    // SAFETY: Standard Win32 alertable wait on our own event handle + thread message queue.
+    unsafe {
+        if wake_event != 0 {
+            let handles = [HANDLE(wake_event as *mut _)];
+            let _ = MsgWaitForMultipleObjects(Some(&handles), false, timeout_ms, QS_ALLINPUT);
+        } else {
+            let _ = MsgWaitForMultipleObjects(None, false, timeout_ms, QS_ALLINPUT);
         }
     }
 }

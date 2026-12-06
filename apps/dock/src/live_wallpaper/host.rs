@@ -20,11 +20,11 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW,
-            FindWindowW, GW_HWNDPREV, GetParent, GetWindow, GetWindowRect, HWND_BOTTOM,
-            MONITORINFOF_PRIMARY, RegisterClassW, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetParent, SetWindowPos,
-            WM_ERASEBKGND, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_VISIBLE,
+            FindWindowW, GW_HWNDPREV, GetParent, GetWindow, GetWindowRect, HTTRANSPARENT,
+            HWND_BOTTOM, IDC_ARROW, LoadCursorW, MONITORINFOF_PRIMARY, RegisterClassW, SMTO_NORMAL,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetParent,
+            SetWindowPos, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
+            WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_VISIBLE,
         },
     },
     core::{BOOL, PCWSTR, w},
@@ -217,7 +217,7 @@ impl HostWindow {
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
                 HOST_CLASS,
                 w!("SoupDock Live Wallpaper"),
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED,
                 local_x,
                 local_y,
                 width,
@@ -301,6 +301,7 @@ fn register_host_class() {
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(host_wnd_proc),
                     hInstance: instance.into(),
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                     lpszClassName: HOST_CLASS,
                     ..Default::default()
                 };
@@ -341,6 +342,10 @@ unsafe extern "system" fn host_wnd_proc(
     if msg == WM_ERASEBKGND {
         // Prevent GDI from painting over our DXGI swapchain surface on parent invalidation.
         return LRESULT(1);
+    }
+    if msg == WM_NCHITTEST {
+        // Always pass pointer hit-testing straight through to Explorer's desktop layer.
+        return LRESULT(HTTRANSPARENT as isize);
     }
     // SAFETY: Standard default window procedure for our passive surface host.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
