@@ -414,16 +414,42 @@ fn worker_main(
                         ([0.0, 0.0, 0.0], 0.0)
                     };
 
-                    for (surface, paused, rendered) in surfaces.iter_mut() {
+                    let ref_height = rt
+                        .displays
+                        .iter()
+                        .find(|d| d.is_primary)
+                        .or_else(|| rt.displays.first())
+                        .map_or(1080.0, |d| d.height() as f32)
+                        .max(1.0);
+
+                    for (idx, (surface, paused, rendered)) in surfaces.iter_mut().enumerate() {
                         if *paused && *rendered {
                             continue;
                         }
+                        let (monitor_offset, display_index) =
+                            rt.displays
+                                .get(idx)
+                                .map_or(([0.0, 0.0], idx as f32), |disp| {
+                                    let cx = f64::from(disp.rect.left + disp.rect.right) * 0.5;
+                                    let cy = f64::from(disp.rect.top + disp.rect.bottom) * 0.5;
+                                    (
+                                        [(cx as f32) / ref_height, (cy as f32) / ref_height],
+                                        if disp.is_primary {
+                                            0.0
+                                        } else {
+                                            (idx + 1) as f32
+                                        },
+                                    )
+                                });
                         let params = ShaderParams {
                             resolution: [surface.width as f32, surface.height as f32],
                             time: shader_time,
                             audio_peak: smoothed_audio,
                             accent_rgb,
                             has_accent,
+                            monitor_offset,
+                            display_index,
+                            _pad: 0.0,
                         };
                         if shader
                             .render(&d3d.context, surface, config.shader_preset, params)

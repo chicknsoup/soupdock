@@ -42,6 +42,12 @@ pub struct ShaderParams {
     pub audio_peak: f32,
     pub accent_rgb: [f32; 3],
     pub has_accent: f32,
+    /// Panoramic world-space offset of this monitor relative to the virtual desktop
+    /// origin (normalized by reference display height), so multi-monitor setups
+    /// form one expansive continuous scene instead of duplicating per display.
+    pub monitor_offset: [f32; 2],
+    pub display_index: f32,
+    pub _pad: f32,
 }
 
 /// Shared hardware D3D11 device + DXGI factory used by both Shader and Video
@@ -369,6 +375,9 @@ cbuffer Params : register(b0) {
     float  u_audio;
     float3 u_accent;
     float  u_has_accent;
+    float2 u_offset;
+    float  u_display_idx;
+    float  u_pad;
 };
 
 float hash21(float2 p) {
@@ -390,7 +399,7 @@ float noise(float2 p) {
 
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float2 p = uv;
-    p.x *= u_res.x / max(u_res.y, 1.0);
+    p.x = p.x * (u_res.x / max(u_res.y, 1.0)) + u_offset.x;
     float t = u_time * 0.22;
     float pulse = 1.0 + u_audio * 0.65;
 
@@ -426,6 +435,9 @@ cbuffer Params : register(b0) {
     float  u_audio;
     float3 u_accent;
     float  u_has_accent;
+    float2 u_offset;
+    float  u_display_idx;
+    float  u_pad;
 };
 
 float hash21(float2 p) {
@@ -437,7 +449,7 @@ float hash21(float2 p) {
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float t = u_time * 0.28;
     float aspect = u_res.x / max(u_res.y, 1.0);
-    float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    float2 p = (uv - 0.5) * float2(aspect, 1.0) + u_offset * 0.35;
 
     float2 c0 = float2(sin(t * 0.7) * 0.55, cos(t * 0.5) * 0.35);
     float2 c1 = float2(cos(t * 0.6 + 1.4) * 0.60, sin(t * 0.8 + 0.7) * 0.38);
@@ -471,6 +483,9 @@ cbuffer Params : register(b0) {
     float  u_audio;
     float3 u_accent;
     float  u_has_accent;
+    float2 u_offset;
+    float  u_display_idx;
+    float  u_pad;
 };
 
 float hash21(float2 p) {
@@ -481,7 +496,7 @@ float hash21(float2 p) {
 
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float2 p = uv * 2.0 - 1.0;
-    p.x *= u_res.x / max(u_res.y, 1.0);
+    p.x = p.x * (u_res.x / max(u_res.y, 1.0)) + u_offset.x * 1.4;
 
     float energy = max(0.12, u_audio);
     float3 col = lerp(float3(0.03, 0.03, 0.06), float3(0.06, 0.05, 0.11), 1.0 - abs(p.y));
@@ -516,6 +531,9 @@ cbuffer Params : register(b0) {
     float  u_audio;
     float3 u_accent;
     float  u_has_accent;
+    float2 u_offset;
+    float  u_display_idx;
+    float  u_pad;
 };
 
 float hash21(float2 p) {
@@ -541,58 +559,137 @@ float comet_streak(float2 p, float t, float period, float offset, float seed) {
     float local_t = t + offset;
     float cycle = floor(local_t / period);
     float frac_t = frac(local_t / period);
-    // Active for ~22% of each cycle so comets feel natural and uncrowded.
-    float active = frac_t / 0.22;
+    // Active for ~20% of each cycle so comets feel spontaneous.
+    float active = frac_t / 0.20;
     if (active > 1.0) return 0.0;
 
     float r1 = hash21(float2(cycle + seed, seed * 3.17));
     float r2 = hash21(float2(cycle * 1.7 + seed, seed * 7.91));
-    float2 start = float2(lerp(-0.65, 0.75, r1), lerp(-0.46, -0.05, r2));
-    float2 dir = normalize(float2(lerp(0.75, 1.0, r2), lerp(0.28, 0.55, r1)));
-    float travel = 1.35;
+    float r3 = hash21(float2(cycle * 2.3 + seed, seed * 13.37));
+
+    // Randomize direction: left->right OR right->left, varied steepness.
+    float dir_sign = (r3 > 0.5) ? 1.0 : -1.0;
+    float2 dir = normalize(float2(dir_sign * lerp(0.55, 1.0, r2), lerp(0.22, 0.72, r1)));
+    float start_x = (dir_sign > 0.0) ? lerp(-0.85, 0.25, r1) : lerp(-0.25, 0.85, r1);
+    float2 start = float2(start_x, lerp(-0.48, -0.04, r2));
+
+    float travel = lerp(1.10, 1.65, r3);
     float2 head = start + dir * (active * travel);
 
     float2 rel = p - head;
     float along = dot(rel, dir);      // <= 0 along the trailing tail
     float perp = abs(dot(rel, float2(-dir.y, dir.x)));
 
-    float tail_len = 0.28 + 0.14 * r1;
+    float tail_len = 0.24 + 0.16 * r1;
     float env = sin(active * 3.14159265);
 
     // Bright glowing head + soft coma halo
     float head_dist = length(rel);
-    float head_glow = exp(-head_dist * 120.0) * 1.6 + exp(-head_dist * 28.0) * 0.35;
+    float head_glow = exp(-head_dist * 125.0) * 1.55 + exp(-head_dist * 28.0) * 0.35;
 
     // Tapered tail strictly behind the head
     float in_tail = step(along, 0.0) * smoothstep(-tail_len, 0.0, along);
     float taper = saturate(1.0 + along / tail_len);
-    float tail_width = lerp(0.0012, 0.0055, taper);
-    float tail = in_tail * exp(-perp / tail_width) * (taper * taper) * 0.95;
+    float tail_width = lerp(0.0012, 0.0052, taper);
+    float tail = in_tail * exp(-perp / tail_width) * (taper * taper) * 0.92;
 
     return (head_glow + tail) * env;
 }
 
+float3 hero_star_layer(float2 p, float t) {
+    float2 q = p * 5.2 + float2(t * 0.025, t * 0.008);
+    float2 base_id = floor(q);
+    float2 base_gv = frac(q) - 0.5;
+    float3 acc = float3(0.0, 0.0, 0.0);
+
+    // Sample 3x3 neighboring cells so bright halos & diffraction spikes never
+    // clip against a single grid cell's square boundary.
+    [unroll]
+    for (int oy = -1; oy <= 1; oy++) {
+        [unroll]
+        for (int ox = -1; ox <= 1; ox++) {
+            float2 nb = float2(float(ox), float(oy));
+            float2 id = base_id + nb;
+
+            float cell_seed = hash21(id + 91.3);
+            float life_len = lerp(5.5, 14.0, cell_seed);
+            float time_shifted = t + cell_seed * 47.3;
+            float cycle = floor(time_shifted / life_len);
+            float life_u = frac(time_shifted / life_len);
+
+            float rnd = hash21(id + cycle * 19.73 + 11.1);
+            if (rnd < 0.72) continue;
+
+            float2 off = float2(
+                hash21(id + cycle * 31.1 + 17.1) - 0.5,
+                hash21(id + cycle * 47.7 + 43.9) - 0.5
+            ) * 0.62;
+            float2 d = base_gv - nb - off;
+            float dist = length(d);
+            if (dist > 1.15) continue;
+
+            float life_env = smoothstep(0.0, 0.18, life_u) * smoothstep(1.0, 0.80, life_u);
+            float radial_fade = smoothstep(1.15, 0.25, dist);
+
+            float f1 = lerp(1.7, 4.9, frac(rnd * 7.3));
+            float f2 = lerp(3.1, 8.7, frac(rnd * 13.9));
+            float f3 = lerp(0.6, 1.9, frac(rnd * 29.1));
+            float tw = 0.50
+                     + 0.25 * sin(t * f1 + rnd * 51.0)
+                     + 0.16 * sin(t * f2 + rnd * 23.0)
+                     + 0.09 * cos(t * f3 + rnd * 89.0);
+            float sparkle = saturate(tw) * life_env * radial_fade;
+            float glint = pow(saturate(tw), 3.0) * life_env;
+
+            float star_size = lerp(0.75, 1.35, frac(rnd * 19.3));
+            float core = exp(-dist * (34.0 / star_size)) * 1.30 + exp(-dist * (11.0 / star_size)) * 0.34;
+            float spike_len = lerp(18.0, 7.0, glint) / star_size;
+            float sx = exp(-abs(d.y) * 95.0) * exp(-abs(d.x) * spike_len);
+            float sy = exp(-abs(d.x) * 95.0) * exp(-abs(d.y) * spike_len);
+            float2 dr = float2(d.x + d.y, d.x - d.y) * 0.7071;
+            float diag = (exp(-abs(dr.y) * 125.0) * exp(-abs(dr.x) * (spike_len * 1.6))
+                        + exp(-abs(dr.x) * 125.0) * exp(-abs(dr.y) * (spike_len * 1.6))) * 0.32;
+
+            float intensity = (core + (sx + sy) * (0.45 + 0.55 * glint) + diag * glint) * sparkle;
+
+            float temp = frac(rnd * 23.7);
+            float3 tint = (temp < 0.33)
+                ? float3(1.0, 0.90, 0.74)
+                : ((temp < 0.66) ? float3(0.95, 0.98, 1.0) : float3(0.74, 0.88, 1.0));
+            acc += tint * intensity;
+        }
+    }
+    return acc;
+}
+
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float2 p = (uv - 0.5) * float2(u_res.x / max(u_res.y, 1.0), 1.0);
+    float2 pw = p + u_offset;
     float t = u_time * 0.18;
 
-    // Deep cosmos + faint nebula glow
+    // Deep cosmos + faint nebula glow (panoramic across displays)
     float3 col = float3(0.015, 0.02, 0.045);
     float3 neb_col = lerp(float3(0.18, 0.25, 0.58), u_accent, u_has_accent * 0.6);
-    float neb = exp(-dot(p - float2(0.25, -0.1), p - float2(0.25, -0.1)) * 2.2)
-              + 0.7 * exp(-dot(p + float2(0.35, 0.18), p + float2(0.35, 0.18)) * 2.8);
+    float2 np = p + float2(sin(u_display_idx * 2.1) * 0.35, cos(u_display_idx * 1.7) * 0.18);
+    float neb = exp(-dot(np - float2(0.25, -0.1), np - float2(0.25, -0.1)) * 2.2)
+              + 0.7 * exp(-dot(np + float2(0.35, 0.18), np + float2(0.35, 0.18)) * 2.8);
     col += neb_col * neb * (0.24 + u_audio * 0.25);
 
-    float s1 = star_layer(p, 18.0, 0.18, t);
-    float s2 = star_layer(p, 32.0, 0.10, t + 13.0);
-    float s3 = star_layer(p, 52.0, 0.05, t + 27.0);
+    float s1 = star_layer(pw, 18.0, 0.18, t);
+    float s2 = star_layer(pw, 32.0, 0.10, t + 13.0);
+    float s3 = star_layer(pw, 52.0, 0.05, t + 27.0);
 
     col += float3(0.88, 0.93, 1.0) * (s1 * 0.95 + s2 * 0.65 + s3 * 0.40);
 
-    // Periodic shooting stars / comets streaking diagonally across the sky
-    float c1 = comet_streak(p, u_time, 6.5, 1.2, 11.3);
-    float c2 = comet_streak(p, u_time, 10.5, 5.8, 37.9);
-    float c3 = comet_streak(p, u_time, 15.0, 11.4, 73.1);
+    // Larger twinkling hero stars with 4-point diffraction spikes (unique per display)
+    col += hero_star_layer(pw, u_time) * (0.85 + u_audio * 0.25);
+
+    // Independent spontaneous shooting stars / comets on every display
+    float ds = u_display_idx * 29.7;
+    float dt_off = u_display_idx * 2.3;
+    float c1 = comet_streak(p, u_time, 6.5, 1.2 + dt_off, 11.3 + ds);
+    float c2 = comet_streak(p, u_time, 10.5, 5.8 + dt_off * 1.3, 37.9 + ds);
+    float c3 = comet_streak(p, u_time, 15.0, 11.4 + dt_off * 0.7, 73.1 + ds);
     float3 comet_tint = lerp(float3(0.76, 0.90, 1.0), u_accent * 0.5 + 0.5, u_has_accent * 0.4);
     col += comet_tint * (c1 + c2 * 0.85 + c3 * 0.75);
 
@@ -608,6 +705,9 @@ cbuffer Params : register(b0) {
     float  u_audio;
     float3 u_accent;
     float  u_has_accent;
+    float2 u_offset;
+    float  u_display_idx;
+    float  u_pad;
 };
 
 float hash21(float2 p) {
@@ -616,25 +716,61 @@ float hash21(float2 p) {
     return frac(p.x * p.y);
 }
 
-float petal_layer(float2 p, float scale, float speed_x, float speed_y, float t, float seed) {
-    float2 q = p * scale - float2(t * speed_x, t * speed_y);
+// Returns float2(alpha, rose_grad) for a realistic notched sakura petal silhouette.
+float2 sakura_petal_shape(float2 d, float soft) {
+    // Normalize into [-1, 1] petal space: base at y = +1, notched top lobes at y = -1.
+    float u = d.x;
+    float v = d.y;
+    if (abs(u) > 1.1 || abs(v) > 1.1) return float2(0.0, 0.0);
+
+    // Teardrop width profile: narrow tapered base (+1), full rounded lobes (-0.45)
+    float v_clamped = clamp(v, -0.999, 0.999);
+    float width = 0.64 * clamp(1.0 - 0.52 * v, 0.08, 1.42) * sqrt(saturate(1.0 - v_clamped * v_clamped));
+    // Classic V-shaped sakura notch at top center (v < -0.45)
+    float notch = (v < -0.42) ? (0.30 * exp(-pow(u / 0.19, 2.0)) * saturate((-v - 0.42) / 0.58)) : 0.0;
+
+    float edge_x = 1.0 - abs(u) / max(width, 0.001);
+    float edge_top = v - (-0.95 + notch);
+    float edge_bot = 0.95 - v;
+    float mask = smoothstep(-soft, soft + 0.08, min(edge_x, min(edge_top * 2.2, edge_bot * 2.2)));
+    float rose = saturate((v + 0.25) * 0.75);
+    return float2(mask, rose);
+}
+
+// Smoothly changing, non-repeating horizontal wind integral so petals drift
+// right, pause, or reverse direction gently over time without jumping.
+float wind_integral(float t) {
+    return 1.35 * sin(t * 0.19)
+         + 0.75 * cos(t * 0.31 + 1.4)
+         + 0.45 * sin(t * 0.53 + 2.7);
+}
+
+float2 petal_layer(float2 p, float scale, float wind_mul, float speed_y, float soft, float density_cut, float t, float seed) {
+    float wx = wind_integral(t + seed * 0.13) * wind_mul;
+    float2 q = p * scale - float2(wx, t * speed_y);
     float2 id = floor(q);
     float2 gv = frac(q) - 0.5;
     float rnd = hash21(id + seed);
-    if (rnd < 0.78) return 0.0;
+    if (rnd < density_cut) return float2(0.0, 0.0);
 
+    // Individual speed & flutter variation per petal within its cell
+    float flutter_f = lerp(0.8, 2.2, frac(rnd * 11.7));
     float2 drift = float2(
-        sin(t * (1.2 + rnd * 1.5) + rnd * 20.0) * 0.22,
-        cos(t * (1.0 + rnd * 1.3) + rnd * 15.0) * 0.18
+        sin(t * flutter_f + rnd * 22.0) * 0.24,
+        cos(t * (flutter_f * 0.78) + rnd * 15.0) * 0.22
     );
     float2 d = gv - drift;
-    float ang = t * (1.5 + rnd * 2.5) + rnd * 30.0;
+
+    // Rotate + 3D tumbling foreshortening
+    float spin = lerp(0.9, 2.8, frac(rnd * 23.1)) * (rnd > 0.94 ? -1.0 : 1.0);
+    float ang = t * spin + rnd * 31.4;
     float ca = cos(ang), sa = sin(ang);
     d = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
-    // Elongated petal silhouette
-    d.x *= 1.8;
-    float r = length(d);
-    return smoothstep(0.11, 0.03, r);
+    float tilt = 0.38 + 0.62 * abs(cos(t * (1.2 + frac(rnd * 7.1) * 2.2) + rnd * 19.0));
+    float pet_scale = lerp(5.4, 8.2, frac(rnd * 17.3));
+    d = float2(d.x * pet_scale, (d.y * pet_scale) / tilt);
+
+    return sakura_petal_shape(d, soft);
 }
 
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
@@ -642,33 +778,50 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float2 p = (uv - 0.5) * float2(aspect, 1.0);
 
     // Moonlit night sky gradient
-    float3 sky = lerp(float3(0.03, 0.05, 0.13), float3(0.10, 0.14, 0.28), uv.y);
+    float3 sky = lerp(float3(0.025, 0.045, 0.12), float3(0.09, 0.13, 0.27), uv.y);
 
-    // Full moon + silver halo in upper right
-    float2 moon_pos = float2(0.38 * aspect * 0.5, -0.22);
-    float md = length(p - moon_pos);
-    float moon = smoothstep(0.115, 0.108, md);
-    float halo = exp(-md * 4.8) * (0.42 + u_audio * 0.15) + exp(-md * 1.9) * 0.18;
-    float3 col = sky + float3(0.75, 0.85, 1.0) * halo + float3(0.95, 0.97, 1.0) * moon;
+    // Subtle twinkling stars in upper sky (panoramic across displays)
+    float2 pw = p + u_offset;
+    float2 sq = pw * 28.0;
+    float sr = hash21(floor(sq));
+    if (sr > 0.92 && uv.y < 0.62) {
+        float sd = length(frac(sq) - 0.5);
+        float tw = 0.5 + 0.5 * sin(u_time * (2.0 + sr * 4.0) + sr * 40.0);
+        sky += float3(0.85, 0.92, 1.0) * smoothstep(0.09, 0.0, sd) * tw * 0.65;
+    }
 
-    // Layered distant mountain silhouettes
-    float m1 = 0.64 + 0.06 * sin(uv.x * 5.2 + 0.8) + 0.03 * cos(uv.x * 11.4);
-    float m2 = 0.74 + 0.05 * sin(uv.x * 7.8 + 2.4) + 0.025 * sin(uv.x * 15.0);
+    // Full moon on primary display so multi-monitor feels like one vast night sky
+    float3 col = sky;
+    if (u_display_idx < 0.5) {
+        float2 moon_pos = float2(0.38 * aspect * 0.5, -0.22);
+        float md = length(p - moon_pos);
+        float moon = smoothstep(0.115, 0.108, md);
+        float halo = exp(-md * 4.8) * (0.42 + u_audio * 0.15) + exp(-md * 1.9) * 0.18;
+        col += float3(0.75, 0.85, 1.0) * halo + float3(0.95, 0.97, 1.0) * moon;
+    }
+
+    // Layered panoramic mountain silhouettes + valley mist
+    float mx = uv.x + u_offset.x * 0.55;
+    float m1 = 0.64 + 0.06 * sin(mx * 5.2 + 0.8) + 0.03 * cos(mx * 11.4);
+    float m2 = 0.74 + 0.05 * sin(mx * 7.8 + 2.4) + 0.025 * sin(mx * 15.0);
     col = lerp(col, float3(0.06, 0.09, 0.18), smoothstep(m1 - 0.008, m1 + 0.008, uv.y));
-    // Soft valley mist between ridges
     col += float3(0.32, 0.42, 0.62) * exp(-abs(uv.y - (m1 + 0.05)) * 18.0) * 0.25;
     col = lerp(col, float3(0.03, 0.05, 0.11), smoothstep(m2 - 0.006, m2 + 0.006, uv.y));
 
-    // Falling glowing cherry blossom petals (3 parallax layers, blowing left -> right)
-    float t = u_time * 0.35;
-    float p1 = petal_layer(p, 7.0, 1.35, 0.72, t, 3.1);
-    float p2 = petal_layer(p, 12.0, 0.95, 0.52, t, 17.7);
-    float p3 = petal_layer(p, 19.0, 0.60, 0.35, t, 41.3);
+    // 4 sparse parallax layers with varied fall speeds & shifting wind direction
+    float t = u_time * 0.34;
+    float2 p4 = petal_layer(pw, 16.0, 0.45, 0.26, 0.06, 0.90, t, 63.7);
+    float2 p3 = petal_layer(pw, 11.5, 0.72, 0.44, 0.05, 0.89, t, 41.3);
+    float2 p2 = petal_layer(pw,  7.8, 1.05, 0.68, 0.04, 0.91, t, 17.7);
+    float2 p1 = petal_layer(pw,  4.6, 1.45, 0.95, 0.22, 0.94, t,  3.1);
 
-    float3 pink = lerp(float3(1.0, 0.74, 0.86), u_accent * 0.4 + float3(0.6, 0.45, 0.55), u_has_accent * 0.35);
-    col = lerp(col, pink * 0.75, p3 * 0.65);
-    col = lerp(col, pink * 0.95, p2 * 0.85);
-    col = lerp(col, pink * 1.10, p1 * 0.92);
+    float3 tip_pink = lerp(float3(1.0, 0.89, 0.94), u_accent * 0.35 + float3(0.65, 0.58, 0.62), u_has_accent * 0.3);
+    float3 base_rose = lerp(float3(0.96, 0.52, 0.70), u_accent * 0.55 + float3(0.45, 0.25, 0.35), u_has_accent * 0.35);
+
+    col = lerp(col, lerp(tip_pink, base_rose, p4.y) * 0.68, p4.x * 0.60);
+    col = lerp(col, lerp(tip_pink, base_rose, p3.y) * 0.85, p3.x * 0.78);
+    col = lerp(col, lerp(tip_pink, base_rose, p2.y) * 1.00, p2.x * 0.92);
+    col = lerp(col, lerp(tip_pink, base_rose, p1.y) * 1.06, p1.x * 0.65);
 
     col += (hash21(pos.xy) - 0.5) / 255.0;
     return float4(saturate(col), 1.0);
@@ -682,6 +835,9 @@ cbuffer Params : register(b0) {
     float  u_audio;
     float3 u_accent;
     float  u_has_accent;
+    float2 u_offset;
+    float  u_display_idx;
+    float  u_pad;
 };
 
 float hash21(float2 p) {
@@ -692,7 +848,7 @@ float hash21(float2 p) {
 
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float aspect = u_res.x / max(u_res.y, 1.0);
-    float2 p = (uv - 0.5) * float2(aspect, 1.0) * 2.2;
+    float2 p = ((uv - 0.5) * float2(aspect, 1.0) + u_offset * 0.6) * 2.2;
     float t = u_time * 0.32;
 
     // Domain-warped fluid ripples
@@ -726,6 +882,9 @@ cbuffer Params : register(b0) {
     float  u_audio;
     float3 u_accent;
     float  u_has_accent;
+    float2 u_offset;
+    float  u_display_idx;
+    float  u_pad;
 };
 
 float hash21(float2 p) {
@@ -790,6 +949,9 @@ cbuffer Params : register(b0) {
     float  u_audio;
     float3 u_accent;
     float  u_has_accent;
+    float2 u_offset;
+    float  u_display_idx;
+    float  u_pad;
 };
 
 float hash21(float2 p) {
@@ -798,48 +960,99 @@ float hash21(float2 p) {
     return frac(p.x * p.y);
 }
 
-float rain_streaks(float2 p, float cols, float speed, float t, float seed) {
-    float2 q = float2(p.x * cols + p.y * 1.2, p.y * 3.5 - t * speed);
-    float2 id = floor(q);
-    float2 gv = frac(q);
+float noise(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+// Fine, natural falling raindrop layer with per-drop speed, length, and slant.
+float rain_layer(float2 uv, float cols, float rows, float speed, float slant, float t, float seed) {
+    float2 p = float2(uv.x * cols + uv.y * slant * cols, uv.y * rows - t * speed);
+    float2 id = floor(p);
+    float2 gv = frac(p);
     float rnd = hash21(id + seed);
-    if (rnd < 0.68) return 0.0;
-    float x_off = 0.2 + 0.6 * frac(rnd * 17.3);
-    float dx = abs(gv.x - x_off);
-    float streak = smoothstep(0.055, 0.0, dx) * smoothstep(0.0, 0.85, gv.y) * smoothstep(1.0, 0.88, gv.y);
-    return streak * (0.4 + 0.6 * rnd);
+    if (rnd < 0.58) return 0.0;
+
+    // Slight per-column offset and drop length variation
+    float x_pos = 0.15 + 0.70 * frac(rnd * 17.31);
+    float drop_len = lerp(0.35, 0.85, frac(rnd * 31.7));
+    float y_start = (1.0 - drop_len) * frac(rnd * 13.1);
+
+    float dx = abs(gv.x - x_pos);
+    float thickness = lerp(0.018, 0.042, frac(rnd * 7.9));
+    float in_y = smoothstep(y_start, y_start + drop_len * 0.85, gv.y)
+               * smoothstep(y_start + drop_len, y_start + drop_len * 0.88, gv.y);
+    return smoothstep(thickness, 0.0, dx) * in_y * lerp(0.35, 1.0, rnd);
+}
+
+// Subtle expanding splash ripples on the wet water/ground plane at the bottom.
+float water_ripples(float2 uv, float t) {
+    float water_y = saturate((uv.y - 0.78) / 0.22);
+    if (water_y <= 0.0) return 0.0;
+    // Perspective foreshortening on the ground plane
+    float2 gp = float2(uv.x * 16.0, water_y * 6.5);
+    float2 id = floor(gp);
+    float2 gv = frac(gp) - 0.5;
+    float rnd = hash21(id + 77.3);
+    if (rnd < 0.45) return 0.0;
+
+    float cycle = frac(t * lerp(0.55, 1.05, rnd) + rnd * 19.0);
+    float2 off = (float2(frac(rnd * 13.7), frac(rnd * 29.3)) - 0.5) * 0.45;
+    float2 d = (gv - off) * float2(1.0, 2.4); // elliptical perspective ring
+    float r = length(d);
+    float ring_r = cycle * 0.42;
+    float ring = exp(-abs(r - ring_r) * 48.0) * (1.0 - cycle) * smoothstep(0.0, 0.08, cycle);
+    return ring * smoothstep(0.0, 0.18, water_y);
 }
 
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float aspect = u_res.x / max(u_res.y, 1.0);
-    float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    float t = u_time;
 
-    // Dark rainy city night base
-    float3 col = lerp(float3(0.02, 0.035, 0.07), float3(0.05, 0.07, 0.12), uv.y);
+    // Deep stormy night sky with slow-drifting rain clouds (panoramic across displays)
+    float2 ruv = float2(uv.x + u_offset.x * 0.65, uv.y);
+    float n1 = noise(float2(ruv.x * 3.5 + t * 0.03, ruv.y * 2.2));
+    float n2 = noise(float2(ruv.x * 7.0 + t * 0.05, ruv.y * 4.5 - t * 0.01));
+    float clouds = n1 * 0.65 + n2 * 0.35;
 
-    // Warm & cool out-of-focus city bokeh lights
-    float2 bokeh_pos[6] = {
-        float2(-0.55, 0.10), float2(-0.22, -0.05), float2(0.08, 0.16),
-        float2(0.36, -0.08), float2(0.62, 0.14), float2(-0.38, 0.24)
-    };
-    float3 bokeh_col[6] = {
-        float3(0.95, 0.55, 0.25), float3(0.25, 0.65, 0.95), float3(0.90, 0.35, 0.55),
-        float3(0.30, 0.80, 0.72), float3(0.98, 0.72, 0.35), float3(0.55, 0.42, 0.95)
-    };
-    for (int i = 0; i < 6; i++) {
-        float fi = float(i);
-        float2 bp = bokeh_pos[i] + float2(sin(u_time * 0.12 + fi) * 0.04, cos(u_time * 0.10 + fi) * 0.02);
-        float d = length(p - bp);
-        float disc = smoothstep(0.14, 0.04, d) * (0.28 + 0.10 * sin(u_time * 0.8 + fi * 2.1));
-        float3 bc = (i == 1 && u_has_accent > 0.5) ? u_accent : bokeh_col[i];
-        col += bc * disc * (1.0 + u_audio * 0.35);
-    }
+    float3 sky_top = float3(0.015, 0.024, 0.046);
+    float3 sky_hor = lerp(float3(0.045, 0.070, 0.115), u_accent * 0.25 + float3(0.035, 0.055, 0.095), u_has_accent * 0.35);
+    float3 col = lerp(sky_top, sky_hor, pow(saturate(uv.y / 0.78), 1.4));
+    col += float3(0.04, 0.06, 0.09) * clouds * smoothstep(0.80, 0.10, uv.y);
 
-    // Layered shimmering rain streaks
-    float r1 = rain_streaks(p, 26.0, 2.8, u_time, 5.1);
-    float r2 = rain_streaks(p, 44.0, 2.0, u_time, 19.4);
-    float r3 = rain_streaks(p, 68.0, 1.4, u_time, 47.8);
-    col += float3(0.72, 0.84, 0.98) * (r1 * 0.42 + r2 * 0.28 + r3 * 0.16);
+    // Subtle distant lightning sheet flash in the clouds every ~11s
+    float l_cycle = frac((t + u_display_idx * 3.7) / 11.5);
+    float flash = exp(-pow((l_cycle - 0.12) * 42.0, 2.0)) * 0.55
+                + exp(-pow((l_cycle - 0.145) * 55.0, 2.0)) * 0.35;
+    col += float3(0.32, 0.42, 0.62) * flash * clouds * smoothstep(0.75, 0.05, uv.y);
+
+    // Distant dark rain-soaked horizon hills & soft ambient mist
+    float ridge = 0.76 + 0.025 * sin(ruv.x * 5.0 + 0.6) + 0.012 * cos(ruv.x * 13.0);
+    float is_ground = smoothstep(ridge - 0.006, ridge + 0.006, uv.y);
+    float3 ground_col = lerp(float3(0.018, 0.026, 0.045), float3(0.032, 0.046, 0.075), saturate((uv.y - 0.76) / 0.24));
+    col = lerp(col, ground_col, is_ground);
+    // Soft low rain mist along the horizon
+    col += float3(0.10, 0.15, 0.22) * exp(-abs(uv.y - 0.77) * 20.0) * (0.45 + u_audio * 0.25);
+
+    // 4 realistic parallax layers of falling night rain (subtle wind slant)
+    float slant = 0.11 + 0.03 * sin(t * 0.25);
+    float r_far  = rain_layer(ruv, 110.0, 4.5, 4.2, slant, t, 11.3);
+    float r_mid1 = rain_layer(ruv,  72.0, 3.6, 5.8, slant, t, 29.7);
+    float r_mid2 = rain_layer(ruv,  46.0, 2.8, 7.6, slant, t, 53.1);
+    float r_near = rain_layer(ruv,  26.0, 2.1, 9.8, slant, t, 83.9);
+
+    float3 rain_tint = float3(0.68, 0.78, 0.90);
+    float rain = r_far * 0.14 + r_mid1 * 0.22 + r_mid2 * 0.32 + r_near * 0.42;
+    col += rain_tint * rain * (0.85 + flash * 0.75 + u_audio * 0.20);
+
+    // Expanding raindrop ripples on the wet ground/water plane
+    float rip = water_ripples(ruv, t);
+    col += float3(0.42, 0.56, 0.72) * rip * (0.45 + flash * 0.5);
 
     col += (hash21(pos.xy) - 0.5) / 255.0;
     return float4(saturate(col), 1.0);
@@ -853,6 +1066,9 @@ cbuffer Params : register(b0) {
     float  u_audio;
     float3 u_accent;
     float  u_has_accent;
+    float2 u_offset;
+    float  u_display_idx;
+    float  u_pad;
 };
 
 float hash21(float2 p) {
@@ -889,18 +1105,20 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     // Soft moonlit winter mist glow near the horizon
     col += float3(0.45, 0.62, 0.85) * exp(-abs(uv.y - 0.72) * 8.0) * (0.18 + u_audio * 0.15);
 
-    // Distant snow-dusted mountain silhouette
-    float ridge1 = 0.73 + 0.045 * sin(uv.x * 4.6 + 1.1) + 0.02 * cos(uv.x * 11.0);
-    float ridge2 = 0.82 + 0.035 * sin(uv.x * 6.8 + 3.0) + 0.015 * sin(uv.x * 16.0);
+    // Distant snow-dusted mountain silhouette (panoramic across displays)
+    float2 pw = p + u_offset;
+    float sx = uv.x + u_offset.x * 0.6;
+    float ridge1 = 0.73 + 0.045 * sin(sx * 4.6 + 1.1) + 0.02 * cos(sx * 11.0);
+    float ridge2 = 0.82 + 0.035 * sin(sx * 6.8 + 3.0) + 0.015 * sin(sx * 16.0);
     col = lerp(col, float3(0.07, 0.11, 0.20), smoothstep(ridge1 - 0.008, ridge1 + 0.008, uv.y));
     col = lerp(col, float3(0.04, 0.07, 0.14), smoothstep(ridge2 - 0.006, ridge2 + 0.006, uv.y));
 
     // 4 parallax layers of drifting snowflakes (far crisp -> foreground soft bokeh)
     float t = u_time * 0.30;
-    float f4 = snow_layer(p, 26.0, 0.42, 0.18, 0.02, t, 7.1);
-    float f3 = snow_layer(p, 16.0, 0.65, 0.30, 0.03, t, 23.4);
-    float f2 = snow_layer(p, 10.0, 0.92, 0.45, 0.05, t, 51.9);
-    float f1 = snow_layer(p,  5.5, 1.35, 0.68, 0.11, t, 89.3);
+    float f4 = snow_layer(pw, 26.0, 0.42, 0.18, 0.02, t, 7.1);
+    float f3 = snow_layer(pw, 16.0, 0.65, 0.30, 0.03, t, 23.4);
+    float f2 = snow_layer(pw, 10.0, 0.92, 0.45, 0.05, t, 51.9);
+    float f1 = snow_layer(pw,  5.5, 1.35, 0.68, 0.11, t, 89.3);
 
     float3 snow_tint = float3(0.92, 0.96, 1.0);
     col += snow_tint * (f4 * 0.40 + f3 * 0.60 + f2 * 0.80 + f1 * 0.55);
