@@ -22,6 +22,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
         with:
           version: 11
@@ -113,11 +115,77 @@ jobs:
 
           Get-ChildItem upload | Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 2) } }
 
+      - name: Generate release notes
+        shell: pwsh
+        run: |
+          $currentTag = if ($env:GITHUB_EVENT_NAME -eq 'push') { $env:GITHUB_REF_NAME } else { "v$env:VERSION" }
+          $prevTag = $null
+          try {
+            $candidate = (git describe --tags --abbrev=0 --match 'v*' 'HEAD^' 2>$null | Select-Object -First 1)
+            if ($candidate) { $prevTag = $candidate.Trim() }
+          } catch {}
+
+          $range = if ($prevTag) { "$prevTag..HEAD" } else { 'HEAD' }
+          $raw = git log $range --no-merges --pretty=format:'%h%x1f%s'
+          $highlights = [System.Collections.Generic.List[string]]::new()
+          $fixes = [System.Collections.Generic.List[string]]::new()
+
+          foreach ($line in $raw) {
+            if (-not $line) { continue }
+            $parts = $line -split [char]0x1f, 2
+            if ($parts.Count -lt 2) { continue }
+            $hash = $parts[0].Trim()
+            $subj = $parts[1].Trim()
+
+            if ($subj -match '^(?<type>feat|perf|refactor|fix)(?:\((?<scope>[^)]+)\))?!?:\s*(?<desc>.+)$') {
+              $type = $Matches['type']
+              $scope = $Matches['scope']
+              $desc = $Matches['desc'].Trim()
+              if ($desc.Length -gt 0) {
+                $desc = $desc.Substring(0, 1).ToUpperInvariant() + $desc.Substring(1)
+              }
+              $bt = [char]96
+              $bullet = if ($scope) { "- **$scope**: $desc ($bt$hash$bt)" } else { "- $desc ($bt$hash$bt)" }
+              if ($type -eq 'fix') {
+                $fixes.Add($bullet)
+              } else {
+                $highlights.Add($bullet)
+              }
+            }
+          }
+
+          $notes = [System.Collections.Generic.List[string]]::new()
+          if ($highlights.Count -gt 0) {
+            $notes.Add('## Highlights')
+            $notes.Add('')
+            foreach ($item in $highlights) { $notes.Add($item) }
+            $notes.Add('')
+          }
+          if ($fixes.Count -gt 0) {
+            $notes.Add('## Bug fixes')
+            $notes.Add('')
+            foreach ($item in $fixes) { $notes.Add($item) }
+            $notes.Add('')
+          }
+          if ($notes.Count -eq 0) {
+            $notes.Add("Maintenance release $currentTag.")
+            $notes.Add('')
+          }
+          if ($prevTag) {
+            $notes.Add("**Full Changelog**: https://github.com/$env:GITHUB_REPOSITORY/compare/$prevTag...$currentTag")
+          }
+
+          $notes -join "`n" | Set-Content -Encoding utf8NoBOM release-notes.md
+          Write-Host "--- Generated release notes ($range) ---"
+          Get-Content release-notes.md
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: soupdock-${{ env.VERSION }}
-          path: upload/
+          path: |
+            upload/
+            release-notes.md
           retention-days: 14
 
       - name: Publish GitHub Release
@@ -130,7 +198,7 @@ jobs:
             'release', 'create', $env:GITHUB_REF_NAME
           ) + (Get-ChildItem upload -File).FullName + @(
             '--title', "SoupDock $env:GITHUB_REF_NAME",
-            '--generate-notes'
+            '--notes-file', 'release-notes.md'
           )
           if ($env:GITHUB_REF_NAME -match '-') {
             $ghArgs += '--prerelease'
