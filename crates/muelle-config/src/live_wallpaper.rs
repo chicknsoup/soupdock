@@ -21,6 +21,11 @@ pub enum ShaderPreset {
     MeshGradient,
     AudioWaves,
     Starfield,
+    SakuraNight,
+    LiquidGlass,
+    CyberGrid,
+    RainGlass,
+    Snowfall,
     #[default]
     #[serde(other)]
     Aurora,

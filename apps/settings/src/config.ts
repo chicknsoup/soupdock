@@ -45,7 +45,16 @@ export interface WidgetsConfig {
 }
 
 export type LiveWallpaperMode = "off" | "video" | "shader";
-export type ShaderPreset = "aurora" | "mesh-gradient" | "audio-waves" | "starfield";
+export type ShaderPreset =
+  | "aurora"
+  | "mesh-gradient"
+  | "audio-waves"
+  | "starfield"
+  | "sakura-night"
+  | "liquid-glass"
+  | "cyber-grid"
+  | "rain-glass"
+  | "snowfall";
 export type LiveWallpaperDisplays = "all" | "primary";
 export interface LiveWallpaperConfig {
   mode: LiveWallpaperMode;

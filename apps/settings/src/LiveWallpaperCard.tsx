@@ -1,4 +1,4 @@
-import { Card, Row, Segmented, Slider, Toggle } from "./controls";
+import { Card, Row, Segmented, Select, Slider, Toggle } from "./controls";
 import {
   type LiveWallpaperConfig,
   type LiveWallpaperDisplays,
@@ -66,14 +66,19 @@ export function LiveWallpaperCard({
       {cfg.mode === "shader" ? (
         <>
           <Row label="Shader preset">
-            <Segmented<ShaderPreset>
+            <Select<ShaderPreset>
               label="Shader preset"
               value={cfg.shaderPreset}
               options={[
                 { value: "aurora", label: "Aurora" },
-                { value: "mesh-gradient", label: "Mesh" },
-                { value: "audio-waves", label: "Waves" },
-                { value: "starfield", label: "Stars" },
+                { value: "mesh-gradient", label: "Mesh Gradient" },
+                { value: "audio-waves", label: "Audio Waves" },
+                { value: "starfield", label: "Starfield & Comets" },
+                { value: "sakura-night", label: "Sakura Night" },
+                { value: "liquid-glass", label: "Liquid Glass" },
+                { value: "cyber-grid", label: "Cyber Grid" },
+                { value: "rain-glass", label: "Night Rain" },
+                { value: "snowfall", label: "Snowfall" },
               ]}
               onChange={(shaderPreset) => patch({ shaderPreset })}
             />
