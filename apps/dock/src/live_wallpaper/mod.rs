@@ -521,13 +521,13 @@ fn handle_cmd(
                 *needs_rebuild = false;
             } else if !was_active || mode_changed || displays_changed || runtime.is_none() {
                 *needs_rebuild = true;
-            } else if let Some(rt) = runtime.as_mut() {
-                if let EngineRuntime::Video { video, path } = &mut rt.engine {
-                    if config.video_path.as_deref() != Some(path.as_str()) {
-                        *needs_rebuild = true;
-                    } else {
-                        video.set_audio(config.mute, config.volume);
-                    }
+            } else if let Some(rt) = runtime.as_mut()
+                && let EngineRuntime::Video { video, path } = &mut rt.engine
+            {
+                if config.video_path.as_deref() != Some(path.as_str()) {
+                    *needs_rebuild = true;
+                } else {
+                    video.set_audio(config.mute, config.volume);
                 }
             }
         }

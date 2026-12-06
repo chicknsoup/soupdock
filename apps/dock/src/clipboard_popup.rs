@@ -603,13 +603,11 @@ impl ClipboardPopup {
                             return Ok(Some(ClipboardAction::Delete(self.entries[idx].id)));
                         }
                     }
-                    k if k == VK_BACK.0 => {
-                        if self.query.pop().is_some() {
-                            self.scroll = 0.0;
-                            self.selected = 0;
-                            self.caret_visible = true;
-                            self.paint(gfx)?;
-                        }
+                    k if k == VK_BACK.0 && self.query.pop().is_some() => {
+                        self.scroll = 0.0;
+                        self.selected = 0;
+                        self.caret_visible = true;
+                        self.paint(gfx)?;
                     }
                     _ => {}
                 }

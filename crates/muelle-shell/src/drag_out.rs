@@ -275,8 +275,10 @@ mod tests {
         let payload = &bytes[header_size..];
         assert_eq!(payload.len() % 2, 0);
         let units: Vec<u16> = payload
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
             .collect();
         // Must end with double-null terminator.
         assert!(units.len() >= 2);

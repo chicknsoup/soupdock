@@ -1106,10 +1106,6 @@ impl Flight {
     /// Presents the `t = 0` strips without launching yet (`Phase::Armed`), so a
     /// custom title-bar minimize click has zero flicker and silently cancels if
     /// the window does not minimize.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Mirrors start_captured_image in armed standby mode"
-    )]
     pub fn arm_captured_image(
         gfx: &Gfx,
         hwnd: isize,

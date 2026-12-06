@@ -177,7 +177,9 @@ impl Snap {
         let (w, h) = (image.width as usize, image.height as usize);
         let px: Vec<u32> = image
             .bgra
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| u32::from_le_bytes([p[0], p[1], p[2], 255]))
             .collect();
         let mut levels = vec![Level { w, h, px }];
@@ -220,7 +222,7 @@ fn mix(a: u32, b: u32, f: u32) -> u32 {
 #[inline]
 fn premultiply(px: u32, a: f32) -> u32 {
     let k = (a * 256.0) as u32;
-    let ch = |shift: u32| (((px >> shift) & 0xFF) * k >> 8) << shift;
+    let ch = |shift: u32| ((((px >> shift) & 0xFF) * k) >> 8) << shift;
     ch(24) | ch(16) | ch(8) | ch(0)
 }
 
@@ -850,12 +852,16 @@ mod tests {
         };
         let start = Shape::at(win, icon, 0.0, false);
         assert_eq!(span(&start), Some((50.0, 700.0)));
-        let (_, l, r) = row_of(&start, 350.0).expect("row at mid");
+        let Some((_, l, r)) = row_of(&start, 350.0) else {
+            panic!("row at mid");
+        };
         assert!((l - 100.0).abs() < 1e-3 && (r - 1100.0).abs() < 1e-3);
 
         let end = Shape::at(win, icon, 1.0, false);
         assert_eq!(span(&end), Some((1000.0, 1060.0)));
-        let (_, l, r) = row_of(&end, 1030.0).expect("row in icon");
+        let Some((_, l, r)) = row_of(&end, 1030.0) else {
+            panic!("row in icon");
+        };
         assert!((l - 500.0).abs() < 1e-3 && (r - 560.0).abs() < 1e-3);
 
         // Restore must never overshoot the real window height.

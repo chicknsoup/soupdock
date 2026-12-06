@@ -1134,7 +1134,9 @@ mod tests {
 
     #[test]
     fn all_hlsl_shaders_compile() {
-        compile_hlsl(HLSL_COMMON_VS, "vs_main", "vs_5_0").expect("VS failed");
+        if let Err(err) = compile_hlsl(HLSL_COMMON_VS, "vs_main", "vs_5_0") {
+            panic!("HLSL VS failed: {err}");
+        }
         for (name, src) in [
             ("aurora", HLSL_AURORA),
             ("mesh", HLSL_MESH_GRADIENT),
