@@ -56,7 +56,7 @@ use super::{
     TASKBAR_TIMER, TRIM_TIMER, UPDATE_TIMER, WELCOME_TIMER, WIDGET_HOTKEY_ID, WIDGET_MEDIA_CHANGED,
     WIDGET_TICK_TIMER, WIN_D_PRESSED, WM_MOUSELEAVE, WM_POWERBROADCAST,
     feedback::query_bin_in_background,
-    lifecycle::{is_tracked, main_window},
+    lifecycle::{is_tracked, main_window, rebind_location_hook},
     with_app, with_app_then,
 };
 
@@ -101,6 +101,7 @@ pub(super) unsafe extern "system" fn on_win_event(
         // its thumbnail and skipped the genie on its next minimize.
         with_app("restaurar", App::sync);
     } else if event == EVENT_SYSTEM_FOREGROUND {
+        rebind_location_hook(hwnd);
         if tracker::is_task_switcher(hwnd) {
             with_app("Alt+Tab", App::task_switcher_opened);
         } else if taskbar::is_hidden(hwnd) && !launcher::opening_hidden_icons() {
@@ -563,9 +564,9 @@ pub fn menu_bar_progress_tick() {
 pub fn menu_bar_visualizer_tick() {
     with_app("visualizador multimedia", |app| match &mut app.menubar {
         Some(bar) => {
-            bar.visualizer_tick()?;
+            let peak = bar.visualizer_tick()?;
             if let Some(lw) = &app.live_wallpaper {
-                lw.set_audio_peak(bar.audio_peak());
+                lw.set_audio_peak(peak);
             }
             Ok(())
         }
@@ -875,6 +876,16 @@ pub fn menu_bar_tick() {
     with_app("barra superior", |app| {
         if let Some(bar) = &mut app.menubar {
             bar.tick(&app.gfx)?;
+        }
+        app.take_bar_cue();
+        Ok(())
+    });
+}
+
+pub fn menu_bar_clock_tick() {
+    with_app("reloj barra superior", |app| {
+        if let Some(bar) = &mut app.menubar {
+            bar.clock_tick(&app.gfx)?;
         }
         app.take_bar_cue();
         Ok(())

@@ -55,7 +55,7 @@ const CLASS: PCWSTR = w!("Shell_TrayWnd");
 /// Where `ITaskbarList` looks for its window (see `taskband`).
 const TASKBAND: PCWSTR = w!("TaskbandHWND");
 /// How often the window is checked to still be first in line.
-const TICK_MS: u32 = 200;
+const TICK_MS: u32 = 1000;
 /// Explorer answers a program at once, or is hung.
 const FORWARD_MS: u32 = 4000;
 /// After asking programs to add their icons again, Explorer refusing one it

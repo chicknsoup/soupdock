@@ -17,11 +17,10 @@ use windows::{
             },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
-                D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device,
-                ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView,
-                ID3D11Texture2D, ID3D11VertexShader,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_WRITE_DISCARD,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+                D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
+                ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
@@ -50,8 +49,8 @@ pub struct ShaderParams {
     pub _pad: f32,
 }
 
-/// Shared hardware D3D11 device + DXGI factory used by both Shader and Video
-/// live wallpaper engines on the dedicated wallpaper thread.
+/// Hardware D3D11 device + DXGI factory used by the Shader live wallpaper
+/// engine on the dedicated wallpaper thread (single-threaded, no MT lock).
 pub struct D3dDevice {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
@@ -64,48 +63,24 @@ impl D3dDevice {
         let mut device = None;
         let mut context = None;
 
-        // Try with VIDEO_SUPPORT first (required by Media Foundation DXGI device manager).
-        // SAFETY: Standard D3D11 device creation with valid pointers.
-        let created = unsafe {
+        // SAFETY: Standard single-threaded D3D11 device creation with valid pointers.
+        unsafe {
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&feature_levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut context),
             )
-        };
-        if created.is_err() {
-            // Fallback without VIDEO_SUPPORT if the adapter lacks video decode caps.
-            unsafe {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    windows::Win32::Foundation::HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )
-                .context("failed to create D3D11 hardware device for live wallpaper")?;
-            }
+            .context("failed to create D3D11 hardware device for live wallpaper")?;
         }
 
         let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice returned null device"))?;
         let context = context.ok_or_else(|| anyhow!("D3D11CreateDevice returned null context"))?;
-
-        // Enable multithread protection so Media Foundation can safely transfer video frames.
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            unsafe {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-        }
 
         let dxgi_device: IDXGIDevice = device.cast()?;
         let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter()? };
@@ -185,7 +160,6 @@ impl SwapChainSurface {
 
 /// Compiled HLSL pipelines for all 9 built-in procedural wallpaper presets.
 pub struct ShaderEngine {
-    vs: ID3D11VertexShader,
     ps_aurora: ID3D11PixelShader,
     ps_mesh: ID3D11PixelShader,
     ps_waves: ID3D11PixelShader,
@@ -199,7 +173,7 @@ pub struct ShaderEngine {
 }
 
 impl ShaderEngine {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
         let vs_blob = compile_hlsl(HLSL_COMMON_VS, "vs_main", "vs_5_0")?;
         let mut vs = None;
         unsafe {
@@ -230,8 +204,15 @@ impl ShaderEngine {
         }
         let cbuffer = cbuffer.ok_or_else(|| anyhow!("CreateBuffer returned null"))?;
 
+        // Bind invariant pipeline state once on this dedicated single-threaded context.
+        // SAFETY: `vs` and `cbuffer` are valid D3D11 objects created on `device`.
+        unsafe {
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&vs, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(cbuffer.clone())]));
+        }
+
         Ok(Self {
-            vs,
             ps_aurora,
             ps_mesh,
             ps_waves,
@@ -291,10 +272,7 @@ impl ShaderEngine {
             };
             context.RSSetViewports(Some(&[vp]));
             context.OMSetRenderTargets(Some(&[Some(surface.rtv.clone())]), None);
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.VSSetShader(&self.vs, None);
             context.PSSetShader(ps, None);
-            context.PSSetConstantBuffers(0, Some(&[Some(self.cbuffer.clone())]));
             context.Draw(3, 0);
         }
 

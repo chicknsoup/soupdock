@@ -851,6 +851,15 @@ impl ClockWidthCache {
     }
 }
 
+/// Retained DirectComposition visual for the clock label so 1-second ticks can
+/// repaint the clock surface in-place without rebuilding the entire visual tree.
+struct RetainedClock {
+    visual: SpriteVisual,
+    right: f32,
+    bar_height: f32,
+    slot_width: f32,
+}
+
 pub struct MenuBar {
     bluetooth: Option<bluetooth::Monitor>,
     /// The volume slider while it shows, to fold it away when it goes.
@@ -884,6 +893,11 @@ pub struct MenuBar {
     monitor_widths: (f32, [f32; 2]),
     /// Stable slot width for the clock at the current scale and text shape.
     clock_width: ClockWidthCache,
+    /// Retained clock visual for O(1) in-place updates when only `look.clock` changes.
+    retained_clock: Option<RetainedClock>,
+    /// Last `(hour, minute)` observed by the clock timer, used to run full status
+    /// maintenance once per minute while keeping per-second ticks on the fast path.
+    last_clock_minute: Option<(u16, u16)>,
     hwnd: HWND,
     _target: DesktopWindowTarget,
     /// Stable parent: content refreshes must not restart reveal animations.
@@ -1178,6 +1192,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             return unsafe { DefWindowProcW(hwnd, msg, w, l) };
         }
+        WM_TIMER if w.0 == CLOCK_TIMER => app::menu_bar_clock_tick(),
         WM_TIMER if w.0 == POINTER_TIMER => app::menu_bar_check_pointer(),
         WM_TIMER if w.0 == VOLUME_TIMER => app::menu_bar_volume_flush(),
         WM_TIMER if w.0 == VOLUME_POPUP_TIMER => app::menu_bar_volume_popup_timeout(),
@@ -1563,6 +1578,8 @@ impl MenuBar {
             monitor_reading: muelle_shell::monitor::Reading::default(),
             monitor_widths: (0.0, [0.0; 2]),
             clock_width: ClockWidthCache::default(),
+            retained_clock: None,
+            last_clock_minute: None,
             hwnd,
             _target: target,
             surface,
@@ -2720,13 +2737,33 @@ impl MenuBar {
         };
     }
 
+    /// Fast-path clock tick. Within the same minute it only repaints the clock
+    /// text (skipping registry/network/COM scans in `update_status()`). On minute
+    /// boundaries it delegates to `tick()` so battery, network watch, and
+    /// accessory retries keep running on a 1-minute cadence.
+    pub fn clock_tick(&mut self, gfx: &Gfx) -> Result<()> {
+        // SAFETY: Read-only local time query.
+        let now: SYSTEMTIME = unsafe { GetLocalTime() };
+        let minute = (now.wHour, now.wMinute);
+        if self.last_clock_minute != Some(minute) {
+            return self.tick(gfx);
+        }
+        self.schedule_next_clock_tick();
+        let Some(mut look) = self.look.clone() else {
+            return self.refresh(gfx);
+        };
+        look.clock = system::clock_text(self.widgets.clock_seconds);
+        self.apply_look(gfx, look)
+    }
+
     /// One wake-up per minute (or per second when seconds are shown), aligned
     /// to the clock boundary instead of polling.
-    fn schedule_next_clock_tick(&self) {
+    fn schedule_next_clock_tick(&mut self) {
         // SAFETY: Read-only query, then a timer on our own window (setting an
         // existing timer id replaces it).
         unsafe {
             let now: SYSTEMTIME = GetLocalTime();
+            self.last_clock_minute = Some((now.wHour, now.wMinute));
             let delay =
                 clock_tick_delay_ms(now.wSecond, now.wMilliseconds, self.widgets.clock_seconds);
             SetTimer(Some(self.hwnd), CLOCK_TIMER, delay, None);
@@ -3435,6 +3472,11 @@ impl MenuBar {
             self.sync_mirrors(gfx);
             return Ok(());
         }
+        if self.try_update_clock_in_place(gfx, &mut look)? {
+            self.look = Some(look);
+            self.sync_mirrors(gfx);
+            return Ok(());
+        }
         let moment = self
             .look
             .as_ref()
@@ -3648,6 +3690,47 @@ impl MenuBar {
         Ok(icon)
     }
 
+    /// Updates only the retained clock `SpriteVisual` when `look` differs from
+    /// `self.look` solely in `clock` and the stabilized clock slot width is
+    /// unchanged. Returns `Ok(false)` to fall back to a full `build()`.
+    fn try_update_clock_in_place(&mut self, gfx: &Gfx, look: &mut Look) -> Result<bool> {
+        let clock_only = self.look.as_mut().is_some_and(|old| {
+            if old.clock == look.clock {
+                return false;
+            }
+            std::mem::swap(&mut old.clock, &mut look.clock);
+            let same = *old == *look;
+            std::mem::swap(&mut old.clock, &mut look.clock);
+            same
+        });
+        if !clock_only {
+            return Ok(false);
+        }
+        let Some(retained) = &self.retained_clock else {
+            return Ok(false);
+        };
+        let ink = if look.light { Ink::Dark } else { Ink::Light };
+        let brush = gfx.text_brush_tabular(&look.clock, look.scale, false, ink)?;
+        let new_slot = self
+            .clock_width
+            .stabilize(look.scale, &look.clock, brush.width);
+        if (new_slot - retained.slot_width).abs() > f32::EPSILON {
+            return Ok(false);
+        }
+        let visual_left = retained.right - brush.width;
+        retained.visual.SetSize(Vector2 {
+            X: brush.width,
+            Y: brush.height,
+        })?;
+        retained.visual.SetOffset(Vector3 {
+            X: visual_left.round(),
+            Y: ((retained.bar_height - brush.height) / 2.0).round(),
+            Z: 0.0,
+        })?;
+        retained.visual.SetBrush(&brush.brush)?;
+        Ok(true)
+    }
+
     fn build(&mut self, gfx: &Gfx, look: &Look) -> Result<()> {
         let c = &gfx.compositor;
         let scale = look.scale;
@@ -3718,6 +3801,7 @@ impl MenuBar {
         };
 
         self.zones.clear();
+        self.retained_clock = None;
         let mut left_end = px(SIDE_MARGIN);
         // The right edge of the icon, while it shows.
         let mut icon_end = None;
@@ -3955,7 +4039,15 @@ impl MenuBar {
                 )?;
             }
             let visual_left = right - item.width;
-            place(&layers, item, visual_left)?;
+            let visual = place(&layers, item, visual_left)?;
+            if *action == Action::Clock {
+                self.retained_clock = Some(RetainedClock {
+                    visual,
+                    right,
+                    bar_height: height,
+                    slot_width: clock_slot_width,
+                });
+            }
             if *action == Action::Sound {
                 speaker = Some((left, left + item.width));
             }
@@ -5684,10 +5776,10 @@ impl MenuBar {
             && self.visible
             && (!self.auto_hide || self.revealed);
         if active != self.visualizer_timer {
-            // SAFETY: Arms/kills ~25 Hz timer on our live window ONLY while music plays & is visible.
+            // SAFETY: Arms/kills ~20 Hz timer on our live window ONLY while music plays & is visible.
             unsafe {
                 self.visualizer_timer = if active {
-                    SetTimer(Some(self.hwnd), VISUALIZER_TIMER, 40, None) != 0
+                    SetTimer(Some(self.hwnd), VISUALIZER_TIMER, 50, None) != 0
                 } else {
                     let _ = KillTimer(Some(self.hwnd), VISUALIZER_TIMER);
                     false
@@ -5699,7 +5791,7 @@ impl MenuBar {
         }
     }
 
-    pub fn visualizer_tick(&mut self) -> Result<()> {
+    pub fn visualizer_tick(&mut self) -> Result<f32> {
         let playing = self
             .look
             .as_ref()
@@ -5707,17 +5799,13 @@ impl MenuBar {
             .is_some_and(|track| track.playing);
         if !playing || !self.widgets.island_music_visualizer {
             self.sync_visualizer_timer();
-            return Ok(());
+            return Ok(0.0);
         }
         let peak = self.audio.as_ref().map_or(0.0, AudioWatch::peak_level);
         if let Some(viz) = &mut self.visualizer {
             viz.update(peak, true)?;
         }
-        Ok(())
-    }
-
-    pub fn audio_peak(&self) -> f32 {
-        self.audio.as_ref().map_or(0.0, AudioWatch::peak_level)
+        Ok(peak)
     }
 
     pub fn track_accent(&self) -> Option<(u8, u8, u8)> {

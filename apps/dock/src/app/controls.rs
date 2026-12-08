@@ -9,7 +9,10 @@ use muelle_shell::{
     system::{Monitor, monitor_at},
     tray_host::TrayHost,
 };
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    UI::WindowsAndMessaging::IsWindow,
+};
 
 use crate::{
     calendar::{self, Calendar},
@@ -117,9 +120,12 @@ impl App {
     /// menu bar, offers its icons.
     pub(super) fn sync_tray_host(&mut self) {
         if !self.config.menu_bar || !self.config.tray_menu {
-            self.tray_host = None;
+            if self.tray_host.take().is_some() {
+                self.pinned_tray_cache = None;
+            }
         } else if self.tray_host.is_none() {
             self.tray_host = TrayHost::start();
+            self.pinned_tray_cache = None;
         }
         self.sync_pinned_tray();
     }
@@ -129,7 +135,21 @@ impl App {
         let Some(bar) = &mut self.menubar else {
             return;
         };
+        let bar_hwnd = bar.window();
+        let host_gen = self.tray_host.as_ref().map(TrayHost::generation);
+        if let Some((cached_bar, cached_gen, cached_ids, live_hwnds)) = &self.pinned_tray_cache
+            && *cached_bar == bar_hwnd
+            && *cached_gen == host_gen
+            && *cached_ids == self.config.pinned_tray_icons
+            && live_hwnds.iter().all(|&hwnd| {
+                // SAFETY: Read-only check whether a cached window handle still exists.
+                unsafe { IsWindow(Some(HWND(hwnd as *mut _))) }.as_bool()
+            })
+        {
+            return;
+        }
         let poll = self.tray_host.is_some() && !self.config.pinned_tray_icons.is_empty();
+        let mut live_hwnds = Vec::new();
         let items = match &self.tray_host {
             Some(host) if !self.config.pinned_tray_icons.is_empty() => {
                 let all = host.icons();
@@ -138,6 +158,7 @@ impl App {
                     .iter()
                     .filter_map(|id| {
                         let icon = all.iter().find(|icon| icon.stable_id() == *id)?;
+                        live_hwnds.push(icon.window);
                         Some(crate::menubar::PinnedTrayItem {
                             id: id.clone(),
                             image: icon.image.clone(),
@@ -149,7 +170,14 @@ impl App {
         };
         if let Err(error) = bar.set_pinned_tray(&self.gfx, items, poll) {
             muelle_shell::log::line(&format!("pinned tray: {error:#}"));
+            return;
         }
+        self.pinned_tray_cache = Some((
+            bar_hwnd,
+            host_gen,
+            self.config.pinned_tray_icons.clone(),
+            live_hwnds,
+        ));
     }
 
     /// Handles left, double, right, or middle click on a pinned tray icon.

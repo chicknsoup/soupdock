@@ -133,6 +133,7 @@ impl Fixture {
             tray_host: None,
             tray_menu: None,
             pinned_tray_lingering: None,
+            pinned_tray_cache: None,
             calendar: None,
             start_menu: None,
             start_menu_catalog: Vec::new(),

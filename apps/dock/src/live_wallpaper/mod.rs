@@ -213,7 +213,7 @@ impl ActiveRuntime {
         let engine = match config.mode {
             LiveWallpaperMode::Shader => {
                 let d3d = D3dDevice::new()?;
-                let shader = ShaderEngine::new(&d3d.device)?;
+                let shader = ShaderEngine::new(&d3d.device, &d3d.context)?;
                 let mut surfaces = Vec::with_capacity(displays.len());
                 for (win, &disp) in windows.iter().zip(displays.iter()) {
                     let surface = d3d.create_swapchain(win.hwnd, disp.width(), disp.height())?;
@@ -347,11 +347,8 @@ fn worker_main(
         let dt = (now - last_tick).as_secs_f32().clamp(0.0, 0.1);
         last_tick = now;
 
-        // Re-evaluate per-monitor pause state (slower in Video mode for ~0% CPU).
-        let pause_interval = match rt.engine {
-            EngineRuntime::Video { .. } => Duration::from_millis(750),
-            EngineRuntime::Shader { .. } => Duration::from_millis(400),
-        };
+        // Re-evaluate per-monitor pause state once per second to keep DWM IPC minimal.
+        let pause_interval = Duration::from_millis(1000);
         if now.duration_since(last_pause_scan) >= pause_interval {
             last_pause_scan = now;
             let states = evaluate_pause_states(&rt.displays, &config);
@@ -463,7 +460,9 @@ fn worker_main(
                 let frame_budget = if any_active {
                     Duration::from_secs_f64(1.0 / f64::from(config.fps_cap.clamp(15, 60)))
                 } else {
-                    Duration::from_millis(200)
+                    pause_interval
+                        .saturating_sub(now.duration_since(last_pause_scan))
+                        .max(Duration::from_millis(50))
                 };
                 let elapsed = Instant::now().saturating_duration_since(now);
                 if let Some(remaining) = frame_budget.checked_sub(elapsed) {
