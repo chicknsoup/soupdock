@@ -24,7 +24,7 @@ use windows::{
             },
             Dxgi::{
                 Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2,
                 IDXGISwapChain1,
             },
@@ -99,9 +99,10 @@ impl D3dDevice {
         width: u32,
         height: u32,
     ) -> Result<SwapChainSurface> {
+        let (rw, rh) = cap_shader_resolution(width, height);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: width.max(1),
-            Height: height.max(1),
+            Width: rw,
+            Height: rh,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -110,6 +111,7 @@ impl D3dDevice {
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             ..Default::default()
         };
@@ -132,10 +134,24 @@ impl D3dDevice {
         Ok(SwapChainSurface {
             swapchain,
             rtv,
-            width: width.max(1),
-            height: height.max(1),
+            width: rw,
+            height: rh,
         })
     }
+}
+
+/// Caps internal shader render target dimensions to at most 1920x1080 while
+/// preserving the display's exact aspect ratio (including portrait & ultrawide)
+/// so DWM stretches cleanly via `DXGI_SCALING_STRETCH` without distortion.
+fn cap_shader_resolution(width: u32, height: u32) -> (u32, u32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let long = w.max(h) as f32;
+    let short = w.min(h) as f32;
+    let scale = (1920.0 / long).min(1080.0 / short).min(1.0);
+    let rw = ((w as f32 * scale).round() as u32).max(1);
+    let rh = ((h as f32 * scale).round() as u32).max(1);
+    (rw, rh)
 }
 
 /// One monitor's swapchain and render target view.
@@ -1129,5 +1145,15 @@ mod tests {
             compile_hlsl(src, "ps_main", "ps_5_0")
                 .unwrap_or_else(|err| panic!("HLSL preset `{name}` failed: {err}"));
         }
+    }
+
+    #[test]
+    fn cap_shader_resolution_preserves_aspect_ratio() {
+        assert_eq!(cap_shader_resolution(1920, 1080), (1920, 1080));
+        assert_eq!(cap_shader_resolution(1280, 720), (1280, 720));
+        assert_eq!(cap_shader_resolution(3840, 2160), (1920, 1080));
+        assert_eq!(cap_shader_resolution(2560, 1440), (1920, 1080));
+        assert_eq!(cap_shader_resolution(1440, 2560), (1080, 1920));
+        assert_eq!(cap_shader_resolution(3440, 1440), (1920, 804));
     }
 }

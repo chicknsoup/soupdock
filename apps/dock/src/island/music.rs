@@ -69,6 +69,10 @@ pub(crate) struct VisualizerControls {
 }
 
 impl VisualizerControls {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.silent_ticks >= SILENCE_TICKS && self.smoothed_peak == 0.0
+    }
+
     pub(crate) fn update(&mut self, peak: f32, playing: bool) -> Result<()> {
         let audible = playing && peak >= SILENCE_PEAK;
         if audible {

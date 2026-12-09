@@ -965,7 +965,8 @@ pub struct MenuBar {
     progress_controls: Option<ProgressControls>,
     progress_timer: bool,
     visualizer: Option<VisualizerControls>,
-    visualizer_timer: bool,
+    /// Current `VISUALIZER_TIMER` cadence in ms (`0` = off, `50` = active, `250` = silent idle).
+    visualizer_timer_ms: u32,
     last_timeline: Option<(String, String, media::Timeline)>,
     usage_scroll: f32,
     usage_viewport: Option<UsageViewport>,
@@ -1630,7 +1631,7 @@ impl MenuBar {
             progress_controls: None,
             progress_timer: false,
             visualizer: None,
-            visualizer_timer: false,
+            visualizer_timer_ms: 0,
             last_timeline: None,
             usage_scroll: 0.0,
             usage_viewport: None,
@@ -5775,14 +5776,25 @@ impl MenuBar {
             && playing
             && self.visible
             && (!self.auto_hide || self.revealed);
-        if active != self.visualizer_timer {
-            // SAFETY: Arms/kills ~20 Hz timer on our live window ONLY while music plays & is visible.
+        let desired_ms = if !active {
+            0
+        } else if self.visualizer.as_ref().is_some_and(|viz| viz.is_idle()) {
+            250
+        } else {
+            50
+        };
+        if desired_ms != self.visualizer_timer_ms {
+            // SAFETY: Arms/re-paces/kills timer on our live window ONLY while music plays & is visible.
             unsafe {
-                self.visualizer_timer = if active {
-                    SetTimer(Some(self.hwnd), VISUALIZER_TIMER, 50, None) != 0
+                self.visualizer_timer_ms = if desired_ms > 0 {
+                    if SetTimer(Some(self.hwnd), VISUALIZER_TIMER, desired_ms, None) != 0 {
+                        desired_ms
+                    } else {
+                        0
+                    }
                 } else {
                     let _ = KillTimer(Some(self.hwnd), VISUALIZER_TIMER);
-                    false
+                    0
                 };
             }
         }
@@ -5805,6 +5817,7 @@ impl MenuBar {
         if let Some(viz) = &mut self.visualizer {
             viz.update(peak, true)?;
         }
+        self.sync_visualizer_timer();
         Ok(peak)
     }
 
@@ -7009,7 +7022,7 @@ impl Drop for MenuBar {
                 let _ = KillTimer(Some(self.hwnd), FOCUS_TIMER);
             }
         }
-        if self.visualizer_timer {
+        if self.visualizer_timer_ms > 0 {
             // SAFETY: Kills our own visualizer timer before destroying the window.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), VISUALIZER_TIMER);
