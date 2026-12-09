@@ -410,12 +410,7 @@ pub fn run() -> Result<()> {
         ) {
             Ok(host) => {
                 app.widgets = Some(host);
-                SetTimer(
-                    Some(input),
-                    super::WIDGET_TICK_TIMER,
-                    super::WIDGET_TICK_MS,
-                    None,
-                );
+                app.sync_widget_timer();
             }
             Err(error) => eprintln!("muelle: widgets: {error:#}"),
         }

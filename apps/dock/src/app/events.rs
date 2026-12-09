@@ -953,6 +953,7 @@ pub fn widget_context_menu(hwnd: HWND) {
         if let Some(widgets) = &mut app.widgets {
             widgets.on_context_menu(&app.gfx, hwnd)?;
         }
+        app.sync_widget_timer();
         Ok(())
     });
 }
@@ -962,6 +963,7 @@ pub fn widget_dismiss_overlay() {
         if let Some(widgets) = &mut app.widgets {
             widgets.dismiss_overlay();
         }
+        app.sync_widget_timer();
         Ok(())
     });
 }
@@ -2240,6 +2242,12 @@ pub(super) unsafe extern "system" fn wndproc(
             with_app("Alt+Tab", App::check_task_switcher);
         }
         WM_TIMER if w.0 == FULLSCREEN_TIMER => {
+            // SAFETY: `hwnd` is this live window on its owning UI thread; always
+            // cancel on the exact HWND that fired (`self.visual` or `self.input`).
+            // `update_fullscreen()` re-arms the 3s recheck on `self.input` if needed.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), FULLSCREEN_TIMER);
+            }
             with_app("pantalla completa", |app| {
                 app.update_fullscreen()?;
                 if app.config.dock_displays == muelle_config::DockDisplays::PerMonitor {
@@ -2271,6 +2279,7 @@ pub(super) unsafe extern "system" fn wndproc(
                 if let Some(widgets) = &mut app.widgets {
                     widgets.tick(&app.gfx)?;
                 }
+                app.sync_widget_timer();
                 Ok(())
             });
         }
@@ -2279,6 +2288,7 @@ pub(super) unsafe extern "system" fn wndproc(
                 if let Some(widgets) = &mut app.widgets {
                     widgets.toggle_overlay();
                 }
+                app.sync_widget_timer();
                 Ok(())
             });
         }

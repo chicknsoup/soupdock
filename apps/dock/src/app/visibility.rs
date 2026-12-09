@@ -516,7 +516,7 @@ impl App {
                 return Err(error);
             }
         }
-        if !fullscreen && (!bar_fullscreen || self.menubar.is_none()) {
+        if !fullscreen && (!(bar_fullscreen || mirror_fullscreen) || self.menubar.is_none()) {
             // SAFETY: This UI thread owns the timer.
             unsafe {
                 let _ = KillTimer(Some(self.input), FULLSCREEN_TIMER);

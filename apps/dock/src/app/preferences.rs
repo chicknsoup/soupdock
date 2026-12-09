@@ -237,6 +237,7 @@ impl App {
         {
             eprintln!("muelle: widgets: {error:#}");
         }
+        self.sync_widget_timer();
         if let Some(lw) = &mut self.live_wallpaper {
             lw.apply_config(self.config.live_wallpaper.clone());
         }

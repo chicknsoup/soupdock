@@ -39,14 +39,14 @@ use windows::{
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
                 DestroyWindow, FindWindowExW, FindWindowW, GWLP_HWNDPARENT, GetCursorPos,
-                HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-                MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, RegisterClassW, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
-                SetWindowLongPtrW, SetWindowPos, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                TrackPopupMenuEx, WINDOWPOS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-                WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSW,
-                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_POPUP,
+                HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW,
+                MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, RegisterClassW,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+                SetTimer, SetWindowLongPtrW, SetWindowPos, TPM_LEFTALIGN, TPM_RETURNCMD,
+                TPM_RIGHTBUTTON, TrackPopupMenuEx, WINDOWPOS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_WINDOWPOSCHANGING,
+                WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -119,6 +119,7 @@ pub struct WidgetHost {
     sampler: Sampler,
     reading: Reading,
     tick_count: u64,
+    tick_timer_active: bool,
     media_watch: Option<media::Watch>,
     track: Option<media::Track>,
 }
@@ -165,6 +166,7 @@ impl WidgetHost {
             sampler: Sampler::default(),
             reading: Reading::default(),
             tick_count: 0,
+            tick_timer_active: false,
             media_watch: None,
             track: None,
         };
@@ -232,6 +234,29 @@ impl WidgetHost {
             self.redraw_kind(gfx, WidgetKind::Media)?;
         }
         Ok(())
+    }
+
+    /// Whether any desktop widget or the widget overlay needs the 1 Hz tick timer.
+    pub fn needs_tick(&self) -> bool {
+        self.overlay_open || (self.config.enabled && !self.windows.is_empty())
+    }
+
+    /// Arms or disarms the 1 Hz `WIDGET_TICK_TIMER` on `self.owner` only when
+    /// widgets or the overlay are actually active.
+    pub fn sync_tick_timer(&mut self, timer_id: usize, interval_ms: u32) {
+        let active = self.needs_tick();
+        if active == self.tick_timer_active {
+            return;
+        }
+        // SAFETY: `self.owner` is the live main UI window on this thread.
+        unsafe {
+            self.tick_timer_active = if active {
+                SetTimer(Some(self.owner), timer_id, interval_ms, None) != 0
+            } else {
+                let _ = KillTimer(Some(self.owner), timer_id);
+                false
+            };
+        }
     }
 
     /// Periodic 1-second tick for Clock, System Monitor (every 2s), and Esc dismiss in overlay mode.

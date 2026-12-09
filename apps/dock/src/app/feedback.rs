@@ -21,7 +21,7 @@ use super::{
     APP_BADGES_CHANGED, ATTENTION_HOPS, App, BIN_QUERY, BIN_STATE, BREAK_CHECK_MS, BREAK_TIMER,
     Bounce, CHARGING_AGAIN, Entry, HIDE_DELAY_MS, HIDE_TIMER, MAIN_WINDOW, MASCOT_POLL_MS,
     MASCOT_TIMER, RUNNING_LAUNCH_HOPS, Role, WELCOME_DELAY_MS, WELCOME_RETRY_MS, WELCOME_TIMER,
-    WELCOME_TRIES, window_of,
+    WELCOME_TRIES, WIDGET_TICK_MS, WIDGET_TICK_TIMER, window_of,
 };
 
 pub(super) fn app_has_attention(
@@ -498,6 +498,14 @@ impl App {
         self.badge_counts = watch.badges();
         self.sync_badge_visuals()?;
         self.render()
+    }
+
+    /// Starts or stops the 1 Hz desktop widget timer so empty widget lists do
+    /// not wake the UI thread every second.
+    pub(super) fn sync_widget_timer(&mut self) {
+        if let Some(widgets) = &mut self.widgets {
+            widgets.sync_tick_timer(WIDGET_TICK_TIMER, WIDGET_TICK_MS);
+        }
     }
 
     /// Starts or stops the break reminder's minute (see `break_tick`).
