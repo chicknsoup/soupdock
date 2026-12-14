@@ -21,10 +21,11 @@ use windows::{
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW,
             FindWindowW, GW_HWNDPREV, GetParent, GetWindow, GetWindowRect, HTTRANSPARENT,
-            HWND_BOTTOM, IDC_ARROW, LoadCursorW, MONITORINFOF_PRIMARY, RegisterClassW, SMTO_NORMAL,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetParent,
-            SetWindowPos, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
-            WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_VISIBLE,
+            HWND_BOTTOM, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MONITORINFOF_PRIMARY,
+            RegisterClassW, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+            SendMessageTimeoutW, SetParent, SetWindowPos, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSW,
+            WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TRANSPARENT, WS_VISIBLE,
         },
     },
     core::{BOOL, PCWSTR, w},
@@ -249,15 +250,37 @@ impl HostWindow {
         })
     }
 
-    /// Re-asserts Z-order right below desktop icons ONLY if our parent or Z-order
-    /// actually drifted (avoiding unconditional `SetWindowPos`, which triggers
-    /// DWM recomposition flashes on Windows 11 24H2–26H2 Raised Desktop).
-    pub fn enforce_z_order(&self, host: DesktopHost) {
-        // SAFETY: Read-only checks on our own child HWND before mutating Z-order.
+    /// Re-asserts Z-order right below desktop icons ONLY if our parent,
+    /// visibility, or Z-order actually drifted (avoiding unconditional
+    /// `SetWindowPos`, which triggers DWM recomposition flashes on Windows 11
+    /// 24H2–26H2 Raised Desktop).
+    ///
+    /// Returns `false` if this host window or Explorer's desktop parent/anchor
+    /// is no longer valid (e.g., after an Explorer restart), signaling the
+    /// controller to rebuild the runtime.
+    pub fn enforce_z_order(&self, host: DesktopHost, siblings: &[HostWindow]) -> bool {
+        // SAFETY: Read-only validity and Z-order checks on our own child HWND
+        // and Explorer's desktop host before mutating Z-order.
         unsafe {
+            if !IsWindow(Some(self.hwnd)).as_bool() || !IsWindow(Some(host.parent)).as_bool() {
+                return false;
+            }
+            if !IsWindowVisible(host.parent).as_bool() {
+                return false;
+            }
+            if let Some(anchor) = host.insert_after
+                && !IsWindow(Some(anchor)).as_bool()
+            {
+                return false;
+            }
+
             let parent_ok = GetParent(self.hwnd).ok() == Some(host.parent);
-            if parent_ok && is_positioned_below(self.hwnd, host.insert_after) {
-                return;
+            let visible_ok = IsWindowVisible(self.hwnd).as_bool();
+            if parent_ok
+                && visible_ok
+                && is_immediately_below_anchor(self.hwnd, host.insert_after, siblings)
+            {
+                return true;
             }
             if !parent_ok {
                 let _ = SetParent(self.hwnd, Some(host.parent));
@@ -270,8 +293,9 @@ impl HostWindow {
                 0,
                 0,
                 0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             );
+            true
         }
     }
 }
@@ -311,12 +335,18 @@ fn register_host_class() {
     });
 }
 
-unsafe fn is_positioned_below(hwnd: HWND, anchor: Option<HWND>) -> bool {
+/// Verifies that `hwnd` sits immediately below `anchor` (`SHELLDLL_DefView`),
+/// allowing only our own sibling `HostWindow`s between them. If Explorer raises
+/// its static/slideshow wallpaper `WorkerW` between `SHELLDLL_DefView` and
+/// `hwnd`, this returns `false` so we re-assert Z-order above `WorkerW`.
+unsafe fn is_immediately_below_anchor(
+    hwnd: HWND,
+    anchor: Option<HWND>,
+    siblings: &[HostWindow],
+) -> bool {
     let Some(anchor) = anchor else {
         return true;
     };
-    // Walk upward (`GW_HWNDPREV`) from `hwnd`; if we encounter `anchor`
-    // (`SHELLDLL_DefView`), `hwnd` is already strictly behind desktop icons.
     let mut cur = hwnd;
     for _ in 0..32 {
         let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
@@ -327,6 +357,9 @@ unsafe fn is_positioned_below(hwnd: HWND, anchor: Option<HWND>) -> bool {
         }
         if prev == anchor {
             return true;
+        }
+        if !siblings.iter().any(|s| s.hwnd == prev) {
+            return false;
         }
         cur = prev;
     }

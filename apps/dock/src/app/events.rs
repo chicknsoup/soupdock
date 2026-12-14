@@ -2134,6 +2134,12 @@ pub(super) unsafe extern "system" fn wndproc(
             // FindWindow can return either dock HWND. Both must accept Settings'
             // notification; broadcast duplicates share one queued brush update.
             queue_backdrop_refresh(main_window());
+            with_app("fondo animado tras cambio de fondo", |app| {
+                if let Some(lw) = &app.live_wallpaper {
+                    lw.on_desktop_refresh();
+                }
+                Ok(())
+            });
         }
         WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED => {
             queue_backdrop_refresh(main_window());
@@ -2311,6 +2317,9 @@ pub(super) unsafe extern "system" fn wndproc(
                 if let Some(bar) = &mut app.menubar {
                     bar.re_reserve();
                 }
+                if let Some(lw) = &app.live_wallpaper {
+                    lw.on_desktop_refresh();
+                }
                 app.companion_locked(false);
                 app.weather_locked(false);
                 app.weather_resumed()?;
@@ -2392,6 +2401,9 @@ pub(super) unsafe extern "system" fn wndproc(
                 if let Some(bar) = &mut app.menubar {
                     bar.re_reserve();
                 }
+                if let Some(lw) = &app.live_wallpaper {
+                    lw.on_desktop_refresh();
+                }
                 app.weather_suspended(false);
                 app.weather_resumed()?;
                 // Asleep was a pause; awake may be the first time today.
@@ -2439,6 +2451,9 @@ pub(super) unsafe extern "system" fn wndproc(
             crate::overlays::reclaim();
             with_app("Explorer reiniciado", |app| {
                 app.taskbar_attempts = 0;
+                if let Some(lw) = &app.live_wallpaper {
+                    lw.on_desktop_refresh();
+                }
                 Ok(())
             });
             // SAFETY: `hwnd` is this live window on its owning UI thread.

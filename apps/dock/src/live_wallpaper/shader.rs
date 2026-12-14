@@ -172,13 +172,17 @@ pub struct SwapChainSurface {
 }
 
 impl SwapChainSurface {
-    pub fn present(&self) {
+    pub fn present(&self) -> Result<()> {
         // SAFETY: Presents the rendered frame to DWM without blocking on vsync
         // since the wallpaper loop already paces to `fps_cap`.
+        // `HRESULT::ok()` succeeds for `S_OK` and `DXGI_STATUS_OCCLUDED`, while
+        // surfacing `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET` so
+        // the worker thread can rebuild the D3D11 runtime.
         unsafe {
-            let _ = self
-                .swapchain
-                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+            self.swapchain
+                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+                .ok()
+                .context("DXGI swapchain Present failed")
         }
     }
 }
@@ -298,7 +302,7 @@ impl ShaderEngine {
             context.Draw(3, 0);
         }
 
-        surface.present();
+        surface.present()?;
         Ok(())
     }
 }
