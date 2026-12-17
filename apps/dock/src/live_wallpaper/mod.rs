@@ -284,7 +284,7 @@ fn worker_main(
 
     let mut runtime: Option<ActiveRuntime> = None;
     let mut needs_rebuild = config.is_active();
-    let mut shader_time: f32 = 0.0;
+    let mut shader_time: f64 = 0.0;
     let mut smoothed_audio: f32 = 0.0;
     let mut last_tick = Instant::now();
     let mut last_pause_scan = Instant::now() - Duration::from_secs(10);
@@ -404,9 +404,11 @@ fn worker_main(
                 let any_active = surfaces.iter().any(|(_, paused, _)| !*paused);
                 let any_unrendered = surfaces.iter().any(|(_, _, rendered)| !*rendered);
                 if any_active || any_unrendered {
-                    let speed = (config.shader_speed as f32) / 100.0;
+                    let speed = f64::from(config.shader_speed) / 100.0;
                     if any_active {
-                        shader_time += dt * speed;
+                        // Accumulate in f64 and wrap every 2 hours so `u_time` keeps
+                        // sub-millisecond f32 precision across multi-day uptimes.
+                        shader_time = (shader_time + f64::from(dt) * speed) % 7200.0;
                     }
 
                     let target_audio = if config.audio_reactive {
@@ -459,7 +461,7 @@ fn worker_main(
                                 });
                         let params = ShaderParams {
                             resolution: [surface.width as f32, surface.height as f32],
-                            time: shader_time,
+                            time: shader_time as f32,
                             audio_peak: smoothed_audio,
                             accent_rgb,
                             has_accent,
