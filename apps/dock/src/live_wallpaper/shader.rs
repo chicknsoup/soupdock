@@ -1,7 +1,7 @@
 //! D3D11 + HLSL procedural live wallpaper renderer (4 built-in presets with
 //! live WASAPI audio reactivity and album-art accent tinting).
 
-use std::mem::size_of;
+use std::{mem::size_of, sync::OnceLock};
 
 use anyhow::{Context, Result, anyhow};
 use muelle_config::ShaderPreset;
@@ -202,24 +202,35 @@ pub struct ShaderEngine {
     cbuffer: ID3D11Buffer,
 }
 
+static VS_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+static PS_AURORA_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+static PS_MESH_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+static PS_WAVES_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+static PS_STARFIELD_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+static PS_SAKURA_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+static PS_LIQUID_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+static PS_CYBER_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+static PS_RAIN_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+static PS_SNOWFALL_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+
 impl ShaderEngine {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
-        let vs_blob = compile_hlsl(HLSL_COMMON_VS, "vs_main", "vs_5_0")?;
+        let vs_bytes = cached_bytecode(&VS_BYTECODE, HLSL_COMMON_VS, "vs_main", "vs_5_0")?;
         let mut vs = None;
         unsafe {
-            device.CreateVertexShader(blob_bytes(&vs_blob), None, Some(&mut vs))?;
+            device.CreateVertexShader(vs_bytes, None, Some(&mut vs))?;
         }
         let vs = vs.ok_or_else(|| anyhow!("CreateVertexShader returned null"))?;
 
-        let ps_aurora = create_ps(device, HLSL_AURORA)?;
-        let ps_mesh = create_ps(device, HLSL_MESH_GRADIENT)?;
-        let ps_waves = create_ps(device, HLSL_AUDIO_WAVES)?;
-        let ps_starfield = create_ps(device, HLSL_STARFIELD)?;
-        let ps_sakura = create_ps(device, HLSL_SAKURA_NIGHT)?;
-        let ps_liquid = create_ps(device, HLSL_LIQUID_GLASS)?;
-        let ps_cyber = create_ps(device, HLSL_CYBER_GRID)?;
-        let ps_rain = create_ps(device, HLSL_RAIN_GLASS)?;
-        let ps_snowfall = create_ps(device, HLSL_SNOWFALL)?;
+        let ps_aurora = create_ps(device, &PS_AURORA_BYTECODE, HLSL_AURORA)?;
+        let ps_mesh = create_ps(device, &PS_MESH_BYTECODE, HLSL_MESH_GRADIENT)?;
+        let ps_waves = create_ps(device, &PS_WAVES_BYTECODE, HLSL_AUDIO_WAVES)?;
+        let ps_starfield = create_ps(device, &PS_STARFIELD_BYTECODE, HLSL_STARFIELD)?;
+        let ps_sakura = create_ps(device, &PS_SAKURA_BYTECODE, HLSL_SAKURA_NIGHT)?;
+        let ps_liquid = create_ps(device, &PS_LIQUID_BYTECODE, HLSL_LIQUID_GLASS)?;
+        let ps_cyber = create_ps(device, &PS_CYBER_BYTECODE, HLSL_CYBER_GRID)?;
+        let ps_rain = create_ps(device, &PS_RAIN_BYTECODE, HLSL_RAIN_GLASS)?;
+        let ps_snowfall = create_ps(device, &PS_SNOWFALL_BYTECODE, HLSL_SNOWFALL)?;
 
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: size_of::<ShaderParams>() as u32,
@@ -307,13 +318,31 @@ impl ShaderEngine {
     }
 }
 
-fn create_ps(device: &ID3D11Device, src: &str) -> Result<ID3D11PixelShader> {
-    let blob = compile_hlsl(src, "ps_main", "ps_5_0")?;
+fn create_ps(
+    device: &ID3D11Device,
+    cache: &OnceLock<Vec<u8>>,
+    src: &str,
+) -> Result<ID3D11PixelShader> {
+    let bytes = cached_bytecode(cache, src, "ps_main", "ps_5_0")?;
     let mut ps = None;
     unsafe {
-        device.CreatePixelShader(blob_bytes(&blob), None, Some(&mut ps))?;
+        device.CreatePixelShader(bytes, None, Some(&mut ps))?;
     }
     ps.ok_or_else(|| anyhow!("CreatePixelShader returned null"))
+}
+
+fn cached_bytecode<'a>(
+    slot: &'a OnceLock<Vec<u8>>,
+    src: &str,
+    entry: &str,
+    target: &str,
+) -> Result<&'a [u8]> {
+    if let Some(bytes) = slot.get() {
+        return Ok(bytes.as_slice());
+    }
+    let blob = compile_hlsl(src, entry, target)?;
+    let bytes = blob_bytes(&blob).to_vec();
+    Ok(slot.get_or_init(|| bytes).as_slice())
 }
 
 fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<ID3DBlob> {

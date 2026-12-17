@@ -380,7 +380,9 @@ fn worker_main(
 
         // Periodically verify host health & Z-order right below SHELLDLL_DefView
         // (read-only unless drifted; triggers rebuild if Explorer recreated host).
-        if now.duration_since(last_z_check) >= Duration::from_secs(2) {
+        // Checking every 150ms keeps overhead negligible while immediately catching
+        // Explorer raising its static/slideshow WorkerW above our surface.
+        if now.duration_since(last_z_check) >= Duration::from_millis(150) {
             last_z_check = now;
             if !rt.enforce_z_order() {
                 needs_rebuild = true;
