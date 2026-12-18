@@ -22,10 +22,10 @@ use windows::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW,
             FindWindowW, GW_HWNDPREV, GetParent, GetWindow, GetWindowRect, HTTRANSPARENT,
             HWND_BOTTOM, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MONITORINFOF_PRIMARY,
-            RegisterClassW, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-            SendMessageTimeoutW, SetParent, SetWindowPos, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSW,
-            WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TRANSPARENT, WS_VISIBLE,
+            RegisterClassW, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SendMessageTimeoutW, SetParent, SetWindowPos, WM_ERASEBKGND,
+            WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_VISIBLE,
         },
     },
     core::{BOOL, PCWSTR, w},
@@ -199,6 +199,7 @@ unsafe extern "system" fn find_classic_workerw_proc(hwnd: HWND, lparam: LPARAM) 
 pub struct HostWindow {
     pub hwnd: HWND,
     parent: HWND,
+    repaint_parent_on_drop: bool,
 }
 
 impl HostWindow {
@@ -247,7 +248,15 @@ impl HostWindow {
         Ok(Self {
             hwnd,
             parent: host.parent,
+            repaint_parent_on_drop: true,
         })
+    }
+
+    /// Suppresses repainting the desktop parent when this window is dropped
+    /// (used during seamless rebuilds where a new `HostWindow` already covers
+    /// the desktop, preventing a 1-frame flash of the static wallpaper).
+    pub fn suppress_drop_repaint(&mut self) {
+        self.repaint_parent_on_drop = false;
     }
 
     /// Re-asserts Z-order right below desktop icons ONLY if our parent,
@@ -286,15 +295,12 @@ impl HostWindow {
                 let _ = SetParent(self.hwnd, Some(host.parent));
             }
             let z_anchor = host.insert_after.unwrap_or(HWND_BOTTOM);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(z_anchor),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
+            let flags = if visible_ok {
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW
+            } else {
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+            };
+            let _ = SetWindowPos(self.hwnd, Some(z_anchor), 0, 0, 0, 0, flags);
             true
         }
     }
@@ -302,17 +308,20 @@ impl HostWindow {
 
 impl Drop for HostWindow {
     fn drop(&mut self) {
-        // SAFETY: Destroys our own child window and repaints the desktop parent
-        // so the static Windows wallpaper returns cleanly without black artifacts.
+        // SAFETY: Destroys our own child window and (when turning off) repaints
+        // the desktop parent so the static Windows wallpaper returns cleanly
+        // without black artifacts.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
-            let _ = InvalidateRect(Some(self.parent), None, true);
-            let _ = RedrawWindow(
-                Some(self.parent),
-                None,
-                None,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-            );
+            if self.repaint_parent_on_drop {
+                let _ = InvalidateRect(Some(self.parent), None, true);
+                let _ = RedrawWindow(
+                    Some(self.parent),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
         }
     }
 }

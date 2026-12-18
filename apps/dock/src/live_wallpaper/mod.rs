@@ -331,15 +331,81 @@ fn worker_main(
         }
 
         if needs_rebuild {
-            runtime = None;
+            // In Video mode, release the previous Media Foundation / DirectComposition
+            // pipeline before creating a new one; in Shader mode, keep the old HostWindow
+            // alive until the replacement has presented its first frame so the static
+            // Windows wallpaper never flashes during a rebuild.
+            if config.mode != LiveWallpaperMode::Shader {
+                runtime = None;
+            }
             match ActiveRuntime::build(&config) {
-                Ok(rt) => {
+                Ok(mut rt) => {
+                    if let EngineRuntime::Shader {
+                        d3d,
+                        shader,
+                        surfaces,
+                    } = &mut rt.engine
+                    {
+                        let (accent_rgb, has_accent) = if config.sync_music_accent {
+                            telemetry
+                                .accent()
+                                .map_or(([0.0, 0.0, 0.0], 0.0), |rgb| (rgb, 1.0))
+                        } else {
+                            ([0.0, 0.0, 0.0], 0.0)
+                        };
+                        let ref_height = rt
+                            .displays
+                            .iter()
+                            .find(|d| d.is_primary)
+                            .or_else(|| rt.displays.first())
+                            .map_or(1080.0, |d| d.height() as f32)
+                            .max(1.0);
+                        for (idx, (surface, _, rendered)) in surfaces.iter_mut().enumerate() {
+                            let (monitor_offset, display_index) =
+                                rt.displays
+                                    .get(idx)
+                                    .map_or(([0.0, 0.0], idx as f32), |disp| {
+                                        let cx = f64::from(disp.rect.left + disp.rect.right) * 0.5;
+                                        let cy = f64::from(disp.rect.top + disp.rect.bottom) * 0.5;
+                                        (
+                                            [(cx as f32) / ref_height, (cy as f32) / ref_height],
+                                            if disp.is_primary {
+                                                0.0
+                                            } else {
+                                                (idx + 1) as f32
+                                            },
+                                        )
+                                    });
+                            let params = ShaderParams {
+                                resolution: [surface.width as f32, surface.height as f32],
+                                time: shader_time as f32,
+                                audio_peak: smoothed_audio,
+                                accent_rgb,
+                                has_accent,
+                                monitor_offset,
+                                display_index,
+                                _pad: 0.0,
+                            };
+                            if shader
+                                .render(&d3d.context, surface, config.shader_preset, params)
+                                .is_ok()
+                            {
+                                *rendered = true;
+                            }
+                        }
+                    }
+                    if let Some(mut old_rt) = runtime.take() {
+                        for win in &mut old_rt.windows {
+                            win.suppress_drop_repaint();
+                        }
+                    }
                     runtime = Some(rt);
                     needs_rebuild = false;
                     last_pause_scan = Instant::now() - Duration::from_secs(10);
                     last_z_check = Instant::now();
                 }
                 Err(err) => {
+                    runtime = None;
                     eprintln!("soupdock: live wallpaper init failed: {err:#}");
                     wait_for_event_or_msg(wake_event, 1000);
                     pump_messages();
@@ -380,9 +446,17 @@ fn worker_main(
 
         // Periodically verify host health & Z-order right below SHELLDLL_DefView
         // (read-only unless drifted; triggers rebuild if Explorer recreated host).
-        // Checking every 150ms keeps overhead negligible while immediately catching
-        // Explorer raising its static/slideshow WorkerW above our surface.
-        if now.duration_since(last_z_check) >= Duration::from_millis(150) {
+        // In active Shader mode we check every frame (a few microseconds) so Explorer
+        // raising WorkerW is corrected within a single frame instead of flashing.
+        let z_interval = match &rt.engine {
+            EngineRuntime::Shader { surfaces, .. }
+                if surfaces.iter().any(|(_, paused, _)| !*paused) =>
+            {
+                Duration::ZERO
+            }
+            _ => Duration::from_millis(150),
+        };
+        if now.duration_since(last_z_check) >= z_interval {
             last_z_check = now;
             if !rt.enforce_z_order() {
                 needs_rebuild = true;
