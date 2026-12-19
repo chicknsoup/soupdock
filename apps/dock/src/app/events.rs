@@ -1140,10 +1140,13 @@ impl WinKeyState {
     ) -> WinKeyAction {
         let is_win = vk == u32::from(VK_LWIN.0) || vk == u32::from(VK_RWIN.0);
         if injected {
-            // Another hook/IME (e.g. UniKey) may re-inject shortcut keys like `E`
-            // during `Win+E`. Ignore our own `VK_MASK` and Win keys, but still
-            // mark `other_key` so releasing `Win` never toggles Start Menu.
-            if self.win_down && !is_win && !Self::is_modifier(vk) && vk != u32::from(VK_MASK) {
+            // Another hook/IME (e.g. UniKey, RustyFiles, PowerToys) may re-inject
+            // shortcut keys like `E` or inject a mask key (`0xE8`) after swallowing
+            // a `Win+<key>` combo. Our own `VK_MASK` is only sent after `win_down`
+            // is cleared on Win-up (or after `other_key` is already set on Win+D),
+            // so any non-Win, non-modifier injected key while `win_down` is true
+            // disqualifies a lone Win tap.
+            if self.win_down && !is_win && !Self::is_modifier(vk) {
                 self.other_key = true;
             }
             return WinKeyAction::Pass;
@@ -2762,6 +2765,45 @@ mod backdrop_tests {
         );
         assert_eq!(
             st.handle(vk_e, false, true, false, true, true, false, no_mods, true),
+            WinKeyAction::Pass
+        );
+        assert_eq!(
+            st.handle(lwin, false, true, false, true, true, false, no_mods, false),
+            WinKeyAction::Pass
+        );
+
+        // Win+E where an upstream hook swallows E and injects VK_MASK (0xE8)
+        // while Win is held: Win up must not open Start Menu
+        assert_eq!(
+            st.handle(lwin, true, false, false, true, true, false, no_mods, false),
+            WinKeyAction::Pass
+        );
+        assert_eq!(
+            st.handle(
+                u32::from(VK_MASK),
+                true,
+                false,
+                true,
+                true,
+                true,
+                false,
+                no_mods,
+                true
+            ),
+            WinKeyAction::Pass
+        );
+        assert_eq!(
+            st.handle(
+                u32::from(VK_MASK),
+                false,
+                true,
+                true,
+                true,
+                true,
+                false,
+                no_mods,
+                true
+            ),
             WinKeyAction::Pass
         );
         assert_eq!(
