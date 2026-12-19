@@ -163,13 +163,17 @@ pub struct SwapChainSurface {
 }
 
 impl SwapChainSurface {
-    pub fn present(&self) {
+    pub fn present(&self) -> Result<()> {
         // SAFETY: Presents the rendered frame to DWM without blocking on vsync
         // since the wallpaper loop already paces to `fps_cap`.
+        // `HRESULT::ok()` succeeds for `S_OK` and `DXGI_STATUS_OCCLUDED`, while
+        // surfacing `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET` so
+        // the worker thread can rebuild the D3D11 runtime.
         unsafe {
-            let _ = self
-                .swapchain
-                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+            self.swapchain
+                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+                .ok()
+                .context("DXGI swapchain Present failed")
         }
     }
 }
@@ -292,7 +296,7 @@ impl ShaderEngine {
             context.Draw(3, 0);
         }
 
-        surface.present();
+        surface.present()?;
         Ok(())
     }
 }
@@ -375,9 +379,18 @@ cbuffer Params : register(b0) {
 };
 
 float hash21(float2 p) {
-    p = frac(p * float2(234.34, 435.345));
-    p += dot(p, p + 34.23);
-    return frac(p.x * p.y);
+    p = p - floor(p * (1.0 / 2048.0)) * 2048.0;
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float wrap_angle(float a) {
+    return a - 6.28318530718 * floor(a * 0.15915494309);
+}
+
+float wrap_grid(float v) {
+    return v - floor(v * (1.0 / 2048.0)) * 2048.0;
 }
 
 float noise(float2 p) {
@@ -408,8 +421,8 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
     for (int i = 0; i < 3; i++) {
         float fi = float(i);
-        float wave = sin(p.x * (1.8 + fi * 0.6) + t * (1.1 + fi * 0.35) + fi * 2.1) * 0.14;
-        float n = noise(float2(p.x * 2.2 + t * 0.5 + fi * 3.0, uv.y * 1.4 - t * 0.2));
+        float wave = sin(p.x * (1.8 + fi * 0.6) + wrap_angle(t * (1.1 + fi * 0.35) + fi * 2.1)) * 0.14;
+        float n = noise(float2(p.x * 2.2 + wrap_grid(t * 0.5) + fi * 3.0, uv.y * 1.4 - wrap_grid(t * 0.2)));
         float band = exp(-abs(uv.y - (0.34 + fi * 0.11 + wave + (n - 0.5) * 0.18)) * (7.5 - fi * 1.2));
         float vertical = smoothstep(0.05, 0.65, 1.0 - uv.y) * (0.55 + 0.45 * n);
         float3 tint = (i == 0) ? c1 : ((i == 1) ? c2 : c3);
@@ -435,9 +448,14 @@ cbuffer Params : register(b0) {
 };
 
 float hash21(float2 p) {
-    p = frac(p * float2(127.1, 311.7));
-    p += dot(p, p + 19.19);
-    return frac(p.x * p.y);
+    p = p - floor(p * (1.0 / 2048.0)) * 2048.0;
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float wrap_angle(float a) {
+    return a - 6.28318530718 * floor(a * 0.15915494309);
 }
 
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
@@ -445,10 +463,10 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float aspect = u_res.x / max(u_res.y, 1.0);
     float2 p = (uv - 0.5) * float2(aspect, 1.0) + u_offset * 0.35;
 
-    float2 c0 = float2(sin(t * 0.7) * 0.55, cos(t * 0.5) * 0.35);
-    float2 c1 = float2(cos(t * 0.6 + 1.4) * 0.60, sin(t * 0.8 + 0.7) * 0.38);
-    float2 c2 = float2(sin(t * 0.5 + 3.1) * 0.45, cos(t * 0.7 + 2.2) * 0.42);
-    float2 c3 = float2(cos(t * 0.9 + 4.5) * 0.50, sin(t * 0.4 + 3.8) * 0.32);
+    float2 c0 = float2(sin(wrap_angle(t * 0.7)) * 0.55, cos(wrap_angle(t * 0.5)) * 0.35);
+    float2 c1 = float2(cos(wrap_angle(t * 0.6 + 1.4)) * 0.60, sin(wrap_angle(t * 0.8 + 0.7)) * 0.38);
+    float2 c2 = float2(sin(wrap_angle(t * 0.5 + 3.1)) * 0.45, cos(wrap_angle(t * 0.7 + 2.2)) * 0.42);
+    float2 c3 = float2(cos(wrap_angle(t * 0.9 + 4.5)) * 0.50, sin(wrap_angle(t * 0.4 + 3.8)) * 0.32);
 
     float w0 = exp(-dot(p - c0, p - c0) * 2.4);
     float w1 = exp(-dot(p - c1, p - c1) * 2.2);
@@ -483,9 +501,14 @@ cbuffer Params : register(b0) {
 };
 
 float hash21(float2 p) {
-    p = frac(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return frac(p.x * p.y);
+    p = p - floor(p * (1.0 / 2048.0)) * 2048.0;
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float wrap_angle(float a) {
+    return a - 6.28318530718 * floor(a * 0.15915494309);
 }
 
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
@@ -502,9 +525,11 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         float fi = float(i);
         float freq = 1.6 + fi * 0.55;
         float speed = u_time * (1.1 + fi * 0.25);
+        float ph1 = wrap_angle(speed + fi * 1.3);
+        float ph2 = wrap_angle(-speed * 0.8);
         float amp = (0.14 + 0.32 * energy) * (1.0 - fi * 0.12);
-        float y = sin(p.x * freq + speed + fi * 1.3) * amp
-                + cos(p.x * (freq * 1.7) - speed * 0.8) * amp * 0.35;
+        float y = sin(p.x * freq + ph1) * amp
+                + cos(p.x * (freq * 1.7) + ph2) * amp * 0.35;
         float dist = abs(p.y - y);
         float glow = (0.010 + 0.018 * energy) / (dist + 0.015);
         float3 tint = lerp(primary, secondary, fi / 4.0);
@@ -531,20 +556,29 @@ cbuffer Params : register(b0) {
 };
 
 float hash21(float2 p) {
-    p = frac(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return frac(p.x * p.y);
+    p = p - floor(p * (1.0 / 2048.0)) * 2048.0;
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float wrap_angle(float a) {
+    return a - 6.28318530718 * floor(a * 0.15915494309);
+}
+
+float wrap_grid(float v) {
+    return v - floor(v * (1.0 / 2048.0)) * 2048.0;
 }
 
 float star_layer(float2 uv, float scale, float speed, float t) {
-    float2 p = uv * scale + float2(t * speed, t * speed * 0.25);
+    float2 p = uv * scale + float2(wrap_grid(t * speed), wrap_grid(t * speed * 0.25));
     float2 id = floor(p);
     float2 gv = frac(p) - 0.5;
     float rnd = hash21(id);
     if (rnd < 0.82) return 0.0;
     float2 offset = float2(hash21(id + 11.7) - 0.5, hash21(id + 29.3) - 0.5) * 0.65;
     float d = length(gv - offset);
-    float twinkle = 0.65 + 0.35 * sin(t * (2.0 + rnd * 5.0) + rnd * 60.0);
+    float twinkle = 0.65 + 0.35 * sin(wrap_angle(t * (2.0 + rnd * 5.0) + rnd * 60.0));
     float size = lerp(0.018, 0.048, frac(rnd * 17.3));
     return smoothstep(size, 0.0, d) * twinkle;
 }
@@ -591,7 +625,7 @@ float comet_streak(float2 p, float t, float period, float offset, float seed) {
 }
 
 float3 hero_star_layer(float2 p, float t) {
-    float2 q = p * 5.2 + float2(t * 0.025, t * 0.008);
+    float2 q = p * 5.2 + float2(wrap_grid(t * 0.025), wrap_grid(t * 0.008));
     float2 base_id = floor(q);
     float2 base_gv = frac(q) - 0.5;
     float3 acc = float3(0.0, 0.0, 0.0);
@@ -629,9 +663,9 @@ float3 hero_star_layer(float2 p, float t) {
             float f2 = lerp(3.1, 8.7, frac(rnd * 13.9));
             float f3 = lerp(0.6, 1.9, frac(rnd * 29.1));
             float tw = 0.50
-                     + 0.25 * sin(t * f1 + rnd * 51.0)
-                     + 0.16 * sin(t * f2 + rnd * 23.0)
-                     + 0.09 * cos(t * f3 + rnd * 89.0);
+                     + 0.25 * sin(wrap_angle(t * f1 + rnd * 51.0))
+                     + 0.16 * sin(wrap_angle(t * f2 + rnd * 23.0))
+                     + 0.09 * cos(wrap_angle(t * f3 + rnd * 89.0));
             float sparkle = saturate(tw) * life_env * radial_fade;
             float glint = pow(saturate(tw), 3.0) * life_env;
 
@@ -705,9 +739,18 @@ cbuffer Params : register(b0) {
 };
 
 float hash21(float2 p) {
-    p = frac(p * float2(127.1, 311.7));
-    p += dot(p, p + 34.23);
-    return frac(p.x * p.y);
+    p = p - floor(p * (1.0 / 2048.0)) * 2048.0;
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float wrap_angle(float a) {
+    return a - 6.28318530718 * floor(a * 0.15915494309);
+}
+
+float wrap_grid(float v) {
+    return v - floor(v * (1.0 / 2048.0)) * 2048.0;
 }
 
 // Returns float2(alpha, rose_grad) for a realistic notched sakura petal silhouette.
@@ -721,7 +764,8 @@ float2 sakura_petal_shape(float2 d, float soft) {
     float v_clamped = clamp(v, -0.999, 0.999);
     float width = 0.64 * clamp(1.0 - 0.52 * v, 0.08, 1.42) * sqrt(saturate(1.0 - v_clamped * v_clamped));
     // Classic V-shaped sakura notch at top center (v < -0.45)
-    float notch = (v < -0.42) ? (0.30 * exp(-pow(u / 0.19, 2.0)) * saturate((-v - 0.42) / 0.58)) : 0.0;
+    float un = u / 0.19;
+    float notch = (v < -0.42) ? (0.30 * exp(-(un * un)) * saturate((-v - 0.42) / 0.58)) : 0.0;
 
     float edge_x = 1.0 - abs(u) / max(width, 0.001);
     float edge_top = v - (-0.95 + notch);
@@ -734,14 +778,14 @@ float2 sakura_petal_shape(float2 d, float soft) {
 // Smoothly changing, non-repeating horizontal wind integral so petals drift
 // right, pause, or reverse direction gently over time without jumping.
 float wind_integral(float t) {
-    return 1.35 * sin(t * 0.19)
-         + 0.75 * cos(t * 0.31 + 1.4)
-         + 0.45 * sin(t * 0.53 + 2.7);
+    return 1.35 * sin(wrap_angle(t * 0.19))
+         + 0.75 * cos(wrap_angle(t * 0.31 + 1.4))
+         + 0.45 * sin(wrap_angle(t * 0.53 + 2.7));
 }
 
 float2 petal_layer(float2 p, float scale, float wind_mul, float speed_y, float soft, float density_cut, float t, float seed) {
     float wx = wind_integral(t + seed * 0.13) * wind_mul;
-    float2 q = p * scale - float2(wx, t * speed_y);
+    float2 q = p * scale - float2(wx, wrap_grid(t * speed_y));
     float2 id = floor(q);
     float2 gv = frac(q) - 0.5;
     float rnd = hash21(id + seed);
@@ -750,17 +794,17 @@ float2 petal_layer(float2 p, float scale, float wind_mul, float speed_y, float s
     // Individual speed & flutter variation per petal within its cell
     float flutter_f = lerp(0.8, 2.2, frac(rnd * 11.7));
     float2 drift = float2(
-        sin(t * flutter_f + rnd * 22.0) * 0.24,
-        cos(t * (flutter_f * 0.78) + rnd * 15.0) * 0.22
+        sin(wrap_angle(t * flutter_f + rnd * 22.0)) * 0.24,
+        cos(wrap_angle(t * (flutter_f * 0.78) + rnd * 15.0)) * 0.22
     );
     float2 d = gv - drift;
 
     // Rotate + 3D tumbling foreshortening
     float spin = lerp(0.9, 2.8, frac(rnd * 23.1)) * (rnd > 0.94 ? -1.0 : 1.0);
-    float ang = t * spin + rnd * 31.4;
+    float ang = wrap_angle(t * spin + rnd * 31.4);
     float ca = cos(ang), sa = sin(ang);
     d = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
-    float tilt = 0.38 + 0.62 * abs(cos(t * (1.2 + frac(rnd * 7.1) * 2.2) + rnd * 19.0));
+    float tilt = 0.38 + 0.62 * abs(cos(wrap_angle(t * (1.2 + frac(rnd * 7.1) * 2.2) + rnd * 19.0)));
     float pet_scale = lerp(5.4, 8.2, frac(rnd * 17.3));
     d = float2(d.x * pet_scale, (d.y * pet_scale) / tilt);
 
@@ -780,7 +824,7 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float sr = hash21(floor(sq));
     if (sr > 0.92 && uv.y < 0.62) {
         float sd = length(frac(sq) - 0.5);
-        float tw = 0.5 + 0.5 * sin(u_time * (2.0 + sr * 4.0) + sr * 40.0);
+        float tw = 0.5 + 0.5 * sin(wrap_angle(u_time * (2.0 + sr * 4.0) + sr * 40.0));
         sky += float3(0.85, 0.92, 1.0) * smoothstep(0.09, 0.0, sd) * tw * 0.65;
     }
 
@@ -835,9 +879,14 @@ cbuffer Params : register(b0) {
 };
 
 float hash21(float2 p) {
-    p = frac(p * float2(127.1, 311.7));
-    p += dot(p, p + 19.19);
-    return frac(p.x * p.y);
+    p = p - floor(p * (1.0 / 2048.0)) * 2048.0;
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float wrap_angle(float a) {
+    return a - 6.28318530718 * floor(a * 0.15915494309);
 }
 
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
@@ -849,11 +898,11 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float2 q = p;
     for (int i = 1; i <= 4; i++) {
         float fi = float(i);
-        q.x += (0.35 / fi) * sin(fi * q.y * 1.4 + t * (0.9 + fi * 0.25));
-        q.y += (0.35 / fi) * cos(fi * q.x * 1.4 - t * (0.8 + fi * 0.2));
+        q.x += (0.35 / fi) * sin(fi * q.y * 1.4 + wrap_angle(t * (0.9 + fi * 0.25)));
+        q.y += (0.35 / fi) * cos(fi * q.x * 1.4 - wrap_angle(t * (0.8 + fi * 0.2)));
     }
 
-    float wave = sin(q.x * 2.4 + q.y * 2.1 + t);
+    float wave = sin(q.x * 2.4 + q.y * 2.1 + wrap_angle(t));
     float caustic = pow(saturate(0.5 + 0.5 * cos(q.x * 3.8 - q.y * 3.2)), 5.0);
 
     float3 base_a = lerp(float3(0.06, 0.14, 0.28), u_accent * 0.45, u_has_accent * 0.55);
@@ -862,7 +911,7 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
     float3 col = lerp(base_a, base_b, 0.5 + 0.5 * wave);
     col += highlight * caustic * (0.48 + u_audio * 0.45);
-    col += float3(0.45, 0.35, 0.75) * (0.5 + 0.5 * sin(q.y * 2.0 - t)) * 0.16;
+    col += float3(0.45, 0.35, 0.75) * (0.5 + 0.5 * sin(q.y * 2.0 - wrap_angle(t))) * 0.16;
 
     col += (hash21(pos.xy) - 0.5) / 255.0;
     return float4(saturate(col), 1.0);
@@ -882,9 +931,10 @@ cbuffer Params : register(b0) {
 };
 
 float hash21(float2 p) {
-    p = frac(p * float2(127.1, 311.7));
-    p += dot(p, p + 19.19);
-    return frac(p.x * p.y);
+    p = p - floor(p * (1.0 / 2048.0)) * 2048.0;
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
 }
 
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
@@ -919,7 +969,7 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         float depth = max(uv.y - horizon, 0.004);
         float z = 0.22 / depth;
         float gx = (uv.x - 0.5) * aspect * z * 2.2;
-        float gz = z * 2.2 - u_time * 1.4;
+        float gz = z * 2.2 - frac(u_time * 1.4);
 
         float line_x = abs(frac(gx - 0.5) - 0.5) / max(fwidth(gx), 0.001);
         float line_z = abs(frac(gz - 0.5) - 0.5) / max(fwidth(gz), 0.001);
@@ -949,9 +999,18 @@ cbuffer Params : register(b0) {
 };
 
 float hash21(float2 p) {
-    p = frac(p * float2(127.1, 311.7));
-    p += dot(p, p + 34.23);
-    return frac(p.x * p.y);
+    p = p - floor(p * (1.0 / 2048.0)) * 2048.0;
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float wrap_angle(float a) {
+    return a - 6.28318530718 * floor(a * 0.15915494309);
+}
+
+float wrap_grid(float v) {
+    return v - floor(v * (1.0 / 2048.0)) * 2048.0;
 }
 
 float noise(float2 p) {
@@ -967,7 +1026,7 @@ float noise(float2 p) {
 
 // Fine, natural falling raindrop layer with per-drop speed, length, and slant.
 float rain_layer(float2 uv, float cols, float rows, float speed, float slant, float t, float seed) {
-    float2 p = float2(uv.x * cols + uv.y * slant * cols, uv.y * rows - t * speed);
+    float2 p = float2(uv.x * cols + uv.y * slant * cols, uv.y * rows - wrap_grid(t * speed));
     float2 id = floor(p);
     float2 gv = frac(p);
     float rnd = hash21(id + seed);
@@ -1010,8 +1069,8 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
     // Deep stormy night sky with slow-drifting rain clouds (panoramic across displays)
     float2 ruv = float2(uv.x + u_offset.x * 0.65, uv.y);
-    float n1 = noise(float2(ruv.x * 3.5 + t * 0.03, ruv.y * 2.2));
-    float n2 = noise(float2(ruv.x * 7.0 + t * 0.05, ruv.y * 4.5 - t * 0.01));
+    float n1 = noise(float2(ruv.x * 3.5 + wrap_grid(t * 0.03), ruv.y * 2.2));
+    float n2 = noise(float2(ruv.x * 7.0 + wrap_grid(t * 0.05), ruv.y * 4.5 - wrap_grid(t * 0.01)));
     float clouds = n1 * 0.65 + n2 * 0.35;
 
     float3 sky_top = float3(0.015, 0.024, 0.046);
@@ -1021,8 +1080,10 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
     // Subtle distant lightning sheet flash in the clouds every ~11s
     float l_cycle = frac((t + u_display_idx * 3.7) / 11.5);
-    float flash = exp(-pow((l_cycle - 0.12) * 42.0, 2.0)) * 0.55
-                + exp(-pow((l_cycle - 0.145) * 55.0, 2.0)) * 0.35;
+    float ld1 = (l_cycle - 0.12) * 42.0;
+    float ld2 = (l_cycle - 0.145) * 55.0;
+    float flash = exp(-(ld1 * ld1)) * 0.55
+                + exp(-(ld2 * ld2)) * 0.35;
     col += float3(0.32, 0.42, 0.62) * flash * clouds * smoothstep(0.75, 0.05, uv.y);
 
     // Distant dark rain-soaked horizon hills & soft ambient mist
@@ -1034,7 +1095,7 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     col += float3(0.10, 0.15, 0.22) * exp(-abs(uv.y - 0.77) * 20.0) * (0.45 + u_audio * 0.25);
 
     // 4 realistic parallax layers of falling night rain (subtle wind slant)
-    float slant = 0.11 + 0.03 * sin(t * 0.25);
+    float slant = 0.11 + 0.03 * sin(wrap_angle(t * 0.25));
     float r_far  = rain_layer(ruv, 110.0, 4.5, 4.2, slant, t, 11.3);
     float r_mid1 = rain_layer(ruv,  72.0, 3.6, 5.8, slant, t, 29.7);
     float r_mid2 = rain_layer(ruv,  46.0, 2.8, 7.6, slant, t, 53.1);
@@ -1066,21 +1127,30 @@ cbuffer Params : register(b0) {
 };
 
 float hash21(float2 p) {
-    p = frac(p * float2(127.1, 311.7));
-    p += dot(p, p + 34.23);
-    return frac(p.x * p.y);
+    p = p - floor(p * (1.0 / 2048.0)) * 2048.0;
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float wrap_angle(float a) {
+    return a - 6.28318530718 * floor(a * 0.15915494309);
+}
+
+float wrap_grid(float v) {
+    return v - floor(v * (1.0 / 2048.0)) * 2048.0;
 }
 
 float snow_layer(float2 p, float scale, float speed_y, float wind_x, float soft, float t, float seed) {
-    float2 q = p * scale - float2(t * wind_x, t * speed_y);
+    float2 q = p * scale - float2(wrap_grid(t * wind_x), wrap_grid(t * speed_y));
     float2 id = floor(q);
     float2 gv = frac(q) - 0.5;
     float rnd = hash21(id + seed);
     if (rnd < 0.72) return 0.0;
 
     float2 sway = float2(
-        sin(t * (0.9 + rnd * 1.1) + rnd * 25.0) * 0.26,
-        cos(t * (0.7 + rnd * 0.8) + rnd * 17.0) * 0.14
+        sin(wrap_angle(t * (0.9 + rnd * 1.1) + rnd * 25.0)) * 0.26,
+        cos(wrap_angle(t * (0.7 + rnd * 0.8) + rnd * 17.0)) * 0.14
     );
     float d = length(gv - sway);
     float rad = lerp(0.055, 0.125, frac(rnd * 13.7));

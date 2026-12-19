@@ -44,6 +44,7 @@ use self::{
 enum Command {
     Configure(LiveWallpaperConfig),
     DisplayChanged,
+    RefreshHost,
     Stop,
 }
 
@@ -155,6 +156,12 @@ impl LiveWallpaper {
         self.send(Command::DisplayChanged);
     }
 
+    /// Re-verifies desktop host validity and Z-order (e.g. after wallpaper
+    /// slideshow change, session unlock, Modern Standby wake, or Explorer restart).
+    pub fn on_desktop_refresh(&self) {
+        self.send(Command::RefreshHost);
+    }
+
     pub fn set_audio_peak(&self, peak: f32) {
         self.telemetry.set_audio_peak(peak);
     }
@@ -251,10 +258,10 @@ impl ActiveRuntime {
         })
     }
 
-    fn enforce_z_order(&self) {
-        for win in &self.windows {
-            win.enforce_z_order(self.desktop_host);
-        }
+    fn enforce_z_order(&self) -> bool {
+        self.windows
+            .iter()
+            .all(|win| win.enforce_z_order(self.desktop_host, &self.windows))
     }
 }
 
@@ -277,7 +284,7 @@ fn worker_main(
 
     let mut runtime: Option<ActiveRuntime> = None;
     let mut needs_rebuild = config.is_active();
-    let mut shader_time: f32 = 0.0;
+    let mut shader_time: f64 = 0.0;
     let mut smoothed_audio: f32 = 0.0;
     let mut last_tick = Instant::now();
     let mut last_pause_scan = Instant::now() - Duration::from_secs(10);
@@ -328,18 +335,22 @@ fn worker_main(
             match ActiveRuntime::build(&config) {
                 Ok(rt) => {
                     runtime = Some(rt);
+                    needs_rebuild = false;
                     last_pause_scan = Instant::now() - Duration::from_secs(10);
+                    last_z_check = Instant::now();
                 }
                 Err(err) => {
                     eprintln!("soupdock: live wallpaper init failed: {err:#}");
-                    wait_for_event_or_msg(wake_event, 500);
+                    wait_for_event_or_msg(wake_event, 1000);
                     pump_messages();
+                    continue;
                 }
             }
-            needs_rebuild = false;
         }
 
         let Some(rt) = runtime.as_mut() else {
+            wait_for_event_or_msg(wake_event, 500);
+            pump_messages();
             continue;
         };
 
@@ -364,10 +375,14 @@ fn worker_main(
             }
         }
 
-        // Periodically verify Z-order behind SHELLDLL_DefView (read-only unless drifted).
-        if now.duration_since(last_z_check) >= Duration::from_secs(5) {
+        // Periodically verify host health & Z-order right below SHELLDLL_DefView
+        // (read-only unless drifted; triggers rebuild if Explorer recreated host).
+        if now.duration_since(last_z_check) >= Duration::from_secs(2) {
             last_z_check = now;
-            rt.enforce_z_order();
+            if !rt.enforce_z_order() {
+                needs_rebuild = true;
+                continue;
+            }
         }
 
         match &mut rt.engine {
@@ -386,9 +401,11 @@ fn worker_main(
                 let any_active = surfaces.iter().any(|(_, paused, _)| !*paused);
                 let any_unrendered = surfaces.iter().any(|(_, _, rendered)| !*rendered);
                 if any_active || any_unrendered {
-                    let speed = (config.shader_speed as f32) / 100.0;
+                    let speed = f64::from(config.shader_speed) / 100.0;
                     if any_active {
-                        shader_time += dt * speed;
+                        // Accumulate in f64 and wrap every 2 hours so `u_time` keeps
+                        // sub-millisecond f32 precision across multi-day uptimes.
+                        shader_time = (shader_time + f64::from(dt) * speed) % 7200.0;
                     }
 
                     let target_audio = if config.audio_reactive {
@@ -419,6 +436,7 @@ fn worker_main(
                         .map_or(1080.0, |d| d.height() as f32)
                         .max(1.0);
 
+                    let mut render_failed = false;
                     for (idx, (surface, paused, rendered)) in surfaces.iter_mut().enumerate() {
                         if *paused && *rendered {
                             continue;
@@ -440,7 +458,7 @@ fn worker_main(
                                 });
                         let params = ShaderParams {
                             resolution: [surface.width as f32, surface.height as f32],
-                            time: shader_time,
+                            time: shader_time as f32,
                             audio_peak: smoothed_audio,
                             accent_rgb,
                             has_accent,
@@ -448,12 +466,22 @@ fn worker_main(
                             display_index,
                             _pad: 0.0,
                         };
-                        if shader
-                            .render(&d3d.context, surface, config.shader_preset, params)
-                            .is_ok()
-                        {
-                            *rendered = true;
+                        match shader.render(&d3d.context, surface, config.shader_preset, params) {
+                            Ok(()) => *rendered = true,
+                            Err(err) => {
+                                eprintln!(
+                                    "soupdock: live wallpaper shader render failed; rebuilding: {err:#}"
+                                );
+                                render_failed = true;
+                                break;
+                            }
                         }
+                    }
+                    if render_failed {
+                        needs_rebuild = true;
+                        wait_for_event_or_msg(wake_event, 500);
+                        pump_messages();
+                        continue;
                     }
                 }
 
@@ -507,6 +535,18 @@ fn handle_cmd(
                 let unchanged = runtime.as_ref().is_some_and(|rt| rt.displays == current);
                 if !unchanged {
                     *needs_rebuild = true;
+                }
+            }
+        }
+        Command::RefreshHost => {
+            if config.is_active() {
+                match runtime.as_ref() {
+                    Some(rt) => {
+                        if !rt.enforce_z_order() {
+                            *needs_rebuild = true;
+                        }
+                    }
+                    None => *needs_rebuild = true,
                 }
             }
         }
