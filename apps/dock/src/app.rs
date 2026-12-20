@@ -248,6 +248,8 @@ const WIDGET_MEDIA_CHANGED: u32 = WM_APP + 41;
 const WIN_D_PRESSED: u32 = WM_APP + 42;
 const START_MENU_TOGGLE: u32 = WM_APP + 43;
 const START_MENU_CATALOG_READY: u32 = WM_APP + 44;
+/// Posted when the debounced set of displays playing video changes.
+const VIDEO_CHANGED: u32 = WM_APP + 46;
 const CLIPBOARD_UPDATED: u32 = WM_APP + 45;
 const EDGE_TIMER: usize = 15;
 /// The charger act at most this often, however many times it is plugged.
@@ -733,6 +735,11 @@ pub(crate) struct App {
     taskbar_attempts: u8,
     fullscreen: bool,
     smart_hidden: bool,
+    /// True when the primary dock's current display is actively playing video.
+    video_hidden: bool,
+    /// Monitors currently detected as playing video.
+    video_screens: Vec<RECT>,
+    video_watch: Option<crate::video::Watch>,
     /// Since when the dock's window is kept out of view while it moves to
     /// another display (see `App::reveal_dock`).
     moving_since: Option<Instant>,

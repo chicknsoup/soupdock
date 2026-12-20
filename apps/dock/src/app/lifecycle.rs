@@ -266,6 +266,11 @@ pub fn run() -> Result<()> {
             taskbar_attempts: 0,
             fullscreen: false,
             smart_hidden: false,
+            video_hidden: false,
+            video_screens: Vec::new(),
+            video_watch: config
+                .hide_on_video
+                .then(|| crate::video::Watch::start(input, super::VIDEO_CHANGED)),
             moving_since: None,
             roster,
             tracker: WindowTracker::default(),

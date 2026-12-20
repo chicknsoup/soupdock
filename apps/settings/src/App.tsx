@@ -655,7 +655,7 @@ export function App() {
                     onChange={(mode) => update({ autoHide: mode === "automatic", smartHide: mode === "intelligent" })}
                   />
                 </Row>
-                <SubRow label={t.dockAutoHideSpeed} open={config.autoHide || (config.smartHide ?? false)}>
+                <SubRow label={t.dockAutoHideSpeed} open={config.autoHide || (config.smartHide ?? false) || (config.hideOnVideo ?? true)}>
                   <Segmented<DockAutoHideSpeed>
                     label={t.dockAutoHideSpeed}
                     value={config.dockAutoHideSpeed ?? "normal"}
@@ -667,6 +667,13 @@ export function App() {
                     onChange={(dockAutoHideSpeed) => update({ dockAutoHideSpeed })}
                   />
                 </SubRow>
+                <Row label={t.dockHideOnVideo} hint={t.dockHideOnVideoHint}>
+                  <Toggle
+                    label={t.dockHideOnVideo}
+                    checked={config.hideOnVideo ?? true}
+                    onChange={(hideOnVideo) => update({ hideOnVideo })}
+                  />
+                </Row>
                 <Row icon={<SettingIcon name="bounce" />} label={t.bounceOnOpen}>
                   <Toggle
                     label={t.bounceOnOpen}

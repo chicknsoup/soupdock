@@ -225,6 +225,8 @@
   "dockHidingVisibleHint": "Le Dock reste visible.",
   "dockHidingAutomaticHint": "Apparaît quand le pointeur reste sur son bord.",
   "dockHidingIntelligentHint": "Se masque si la fenêtre active le recouvre.",
+  "dockHideOnVideo": "Masquer pendant une vidéo",
+  "dockHideOnVideoHint": "Masque automatiquement le dock sur l’écran où une vidéo est en cours de lecture.",
   "wallpaperGalleryTitle": "Fonds d’écran",
   "wallpaperApplyLabel": "Utiliser {name} comme fond",
   "wallpaperApplying": "Préparation du fond…",

@@ -137,6 +137,7 @@ export interface Config {
   recent: string[];
   autoHide: boolean;
   smartHide: boolean;
+  hideOnVideo?: boolean;
   iconSize: number;
   dockSize?: number | null;
   iconShape?: IconShape;

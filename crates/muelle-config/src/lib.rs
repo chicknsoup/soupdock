@@ -81,6 +81,8 @@ pub struct Config {
     /// installations and Reset use Config::default(), which enables this mode.
     #[serde(default)]
     pub smart_hide: bool,
+    /// Hide the dock on any display where a video is actively playing.
+    pub hide_on_video: bool,
     /// Icon side at rest, in logical pixels.
     pub icon_size: u32,
     /// Optional explicit dock thickness in logical pixels; `None` sizes the dock
@@ -765,6 +767,7 @@ impl Default for Config {
             taskbar_pins: None,
             auto_hide: false,
             smart_hide: true,
+            hide_on_video: true,
             icon_size: 48,
             dock_size: None,
             icon_shape: IconShape::Original,

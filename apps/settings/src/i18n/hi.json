@@ -225,6 +225,8 @@
   "dockHidingVisibleHint": "डॉक दिखता रहता है।",
   "dockHidingAutomaticHint": "पॉइंटर इसके किनारे पर रोकने पर दिखता है।",
   "dockHidingIntelligentHint": "सक्रिय विंडो के ढकने पर छिपता है।",
+  "dockHideOnVideo": "वीडियो देखते समय छिपाएँ",
+  "dockHideOnVideoHint": "जिस डिस्प्ले पर वीडियो चल रहा है वहाँ डॉक अपने आप छिप जाता है।",
   "wallpaperGalleryTitle": "वॉलपेपर",
   "wallpaperApplyLabel": "{name} को वॉलपेपर बनाएँ",
   "wallpaperApplying": "वॉलपेपर तैयार हो रहा है…",

@@ -202,7 +202,8 @@ impl App {
             self.snapshots.clear();
         }
         let hiding_changed = config.auto_hide != self.config.auto_hide
-            || config.smart_hide != self.config.smart_hide;
+            || config.smart_hide != self.config.smart_hide
+            || config.hide_on_video != self.config.hide_on_video;
         let workspaces_changed = config.show_other_workspaces != self.config.show_other_workspaces;
         let moved = config.dock_position != self.config.dock_position;
         // The search window shares the theme and the language.
@@ -211,6 +212,14 @@ impl App {
             || config.language != self.config.language;
         apply_explorer_pin(&mut self.roster, config.pin_explorer);
         self.slide.omega = config.dock_auto_hide_speed.omega();
+        for dock in &mut self.secondary_docks {
+            dock.set_slide_omega(config.dock_auto_hide_speed.omega());
+        }
+        if config.hide_on_video && self.video_watch.is_none() {
+            self.video_watch = Some(crate::video::Watch::start(self.input, super::VIDEO_CHANGED));
+        } else if !config.hide_on_video && self.video_watch.take().is_some() {
+            self.video_screens.clear();
+        }
         self.config = config;
         if search_changed {
             crate::search_worker::sync(self.config.search.enabled);
@@ -250,6 +259,7 @@ impl App {
         self.refresh()?;
         if hiding_changed {
             // refresh has recomputed overlap for the new policy and geometry.
+            self.update_video_hiding()?;
             self.hide_if_unused()?;
         }
         self.sync_badge_visuals()?;

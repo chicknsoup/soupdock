@@ -48,6 +48,7 @@ mod thumbnails;
 mod title_bar_hook;
 mod tray_menu;
 mod usage;
+mod video;
 mod weather;
 mod widgets;
 

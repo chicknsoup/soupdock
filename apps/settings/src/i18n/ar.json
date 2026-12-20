@@ -225,6 +225,8 @@
   "dockHidingVisibleHint": "يبقى Dock ظاهرًا.",
   "dockHidingAutomaticHint": "يظهر عند إبقاء المؤشر عند حافته.",
   "dockHidingIntelligentHint": "يختفي إذا غطّته النافذة النشطة.",
+  "dockHideOnVideo": "الإخفاء أثناء مشاهدة الفيديو",
+  "dockHideOnVideoHint": "يخفي الشريط تلقائيًا على الشاشة التي يعمل عليها فيديو.",
   "wallpaperGalleryTitle": "خلفيات الشاشة",
   "wallpaperApplyLabel": "استخدام {name} كخلفية",
   "wallpaperApplying": "جارٍ تجهيز الخلفية…",

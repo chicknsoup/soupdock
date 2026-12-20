@@ -225,6 +225,8 @@
   "dockHidingVisibleHint": "ডক দৃশ্যমান থাকে।",
   "dockHidingAutomaticHint": "কিনারায় পয়েন্টার রাখলে দেখা যায়।",
   "dockHidingIntelligentHint": "সক্রিয় উইন্ডো ঢেকে দিলে লুকায়।",
+  "dockHideOnVideo": "ভিডিও দেখার সময় লুকান",
+  "dockHideOnVideoHint": "যে মনিটরে ভিডিও চলছে সেখানে স্বয়ংক্রিয়ভাবে ডক লুকায়।",
   "wallpaperGalleryTitle": "ওয়ালপেপার",
   "wallpaperApplyLabel": "{name} ওয়ালপেপার হিসেবে ব্যবহার করুন",
   "wallpaperApplying": "ওয়ালপেপার প্রস্তুত হচ্ছে…",

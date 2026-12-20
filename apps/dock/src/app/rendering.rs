@@ -252,9 +252,13 @@ impl App {
                 .secondary_docks
                 .iter()
                 .any(|dock| dock.screen == monitor.screen)
-                && let Ok(dock) =
+                && let Ok(mut dock) =
                     crate::secondary_dock::SecondaryDock::new(&self.gfx, monitor, edge)
             {
+                dock.set_slide_omega(self.config.dock_auto_hide_speed.omega());
+                let _ = dock.set_hidden_by_video(
+                    self.config.hide_on_video && self.video_screens.contains(&dock.screen),
+                );
                 self.secondary_docks.push(dock);
             }
         }
@@ -700,7 +704,9 @@ impl App {
         // dock (for example, after launching an app with a dock click).
         let input_zone = if self.hovering || self.drag.is_some() {
             &stage.hover_zone
-        } else if self.config.hides_automatically() && self.slide.target == 1.0 {
+        } else if (self.config.hides_automatically() || self.video_hidden)
+            && self.slide.target == 1.0
+        {
             &stage.edge_zone
         } else {
             &stage.rest_zone

@@ -225,6 +225,8 @@
   "dockHidingVisibleHint": "程序坞保持可见。",
   "dockHidingAutomaticHint": "将指针停在其边缘即可显示。",
   "dockHidingIntelligentHint": "活动窗口占用其区域时隐藏。",
+  "dockHideOnVideo": "观看视频时隐藏",
+  "dockHideOnVideoHint": "在正在播放视频的显示器上自动隐藏程序坞。",
   "wallpaperGalleryTitle": "壁纸",
   "wallpaperApplyLabel": "将{name}设为壁纸",
   "wallpaperApplying": "正在准备壁纸…",

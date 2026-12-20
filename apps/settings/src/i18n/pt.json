@@ -225,6 +225,8 @@
   "dockHidingVisibleHint": "O Dock permanece à vista.",
   "dockHidingAutomaticHint": "Aparece ao deixar o cursor na sua borda.",
   "dockHidingIntelligentHint": "Oculta-se quando a janela ativa ocupa seu espaço.",
+  "dockHideOnVideo": "Ocultar ao assistir vídeo",
+  "dockHideOnVideoHint": "Oculta automaticamente o dock na tela onde um vídeo está sendo reproduzido.",
   "wallpaperGalleryTitle": "Papéis de parede",
   "wallpaperApplyLabel": "Usar {name} como papel de parede",
   "wallpaperApplying": "Preparando fundo…",

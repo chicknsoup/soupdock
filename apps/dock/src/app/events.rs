@@ -53,8 +53,8 @@ use super::{
     PREPARE_MINIMIZE, PREVIEW_TIMER, REFRESH_DELAY_MS, REFRESH_TIMER, SHELL_HOOK, SPI_SETWORKAREA,
     SPRING_TIMER, START_MENU_CATALOG_READY, START_MENU_TOGGLE, SWITCHER_TIMER, SYNC_DELAY_MS,
     SYNC_TIMER, TASKBAR_CREATED, TASKBAR_DELAY_MS, TASKBAR_PREFS_CHANGED, TASKBAR_TAKEN,
-    TASKBAR_TIMER, TRIM_TIMER, UPDATE_TIMER, WELCOME_TIMER, WIDGET_HOTKEY_ID, WIDGET_MEDIA_CHANGED,
-    WIDGET_TICK_TIMER, WIN_D_PRESSED, WM_MOUSELEAVE, WM_POWERBROADCAST,
+    TASKBAR_TIMER, TRIM_TIMER, UPDATE_TIMER, VIDEO_CHANGED, WELCOME_TIMER, WIDGET_HOTKEY_ID,
+    WIDGET_MEDIA_CHANGED, WIDGET_TICK_TIMER, WIN_D_PRESSED, WM_MOUSELEAVE, WM_POWERBROADCAST,
     feedback::query_bin_in_background,
     lifecycle::{is_tracked, main_window, rebind_location_hook},
     with_app, with_app_then,
@@ -2118,6 +2118,7 @@ pub(super) unsafe extern "system" fn wndproc(
             app.set_moving(false);
             Ok(())
         }),
+        VIDEO_CHANGED => with_app("vídeo en reproducción", App::on_video_changed),
         WM_LBUTTONDOWN => with_app("pulsación", App::on_press),
         WM_LBUTTONUP => with_app_then("clic", App::on_release),
         WM_MBUTTONUP => with_app_then("clic central", App::on_middle_click),
