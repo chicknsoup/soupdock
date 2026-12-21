@@ -53,10 +53,10 @@ use super::{
     PREPARE_MINIMIZE, PREVIEW_TIMER, REFRESH_DELAY_MS, REFRESH_TIMER, SHELL_HOOK, SPI_SETWORKAREA,
     SPRING_TIMER, START_MENU_CATALOG_READY, START_MENU_TOGGLE, SWITCHER_TIMER, SYNC_DELAY_MS,
     SYNC_TIMER, TASKBAR_CREATED, TASKBAR_DELAY_MS, TASKBAR_PREFS_CHANGED, TASKBAR_TAKEN,
-    TASKBAR_TIMER, TRIM_TIMER, UPDATE_TIMER, WELCOME_TIMER, WIDGET_HOTKEY_ID, WIDGET_MEDIA_CHANGED,
-    WIDGET_TICK_TIMER, WIN_D_PRESSED, WM_MOUSELEAVE, WM_POWERBROADCAST,
+    TASKBAR_TIMER, TRIM_TIMER, UPDATE_TIMER, VIDEO_CHANGED, WELCOME_TIMER, WIDGET_HOTKEY_ID,
+    WIDGET_MEDIA_CHANGED, WIDGET_TICK_TIMER, WIN_D_PRESSED, WM_MOUSELEAVE, WM_POWERBROADCAST,
     feedback::query_bin_in_background,
-    lifecycle::{is_tracked, main_window},
+    lifecycle::{is_tracked, main_window, rebind_location_hook},
     with_app, with_app_then,
 };
 
@@ -101,6 +101,7 @@ pub(super) unsafe extern "system" fn on_win_event(
         // its thumbnail and skipped the genie on its next minimize.
         with_app("restaurar", App::sync);
     } else if event == EVENT_SYSTEM_FOREGROUND {
+        rebind_location_hook(hwnd);
         if tracker::is_task_switcher(hwnd) {
             with_app("Alt+Tab", App::task_switcher_opened);
         } else if taskbar::is_hidden(hwnd) && !launcher::opening_hidden_icons() {
@@ -563,9 +564,9 @@ pub fn menu_bar_progress_tick() {
 pub fn menu_bar_visualizer_tick() {
     with_app("visualizador multimedia", |app| match &mut app.menubar {
         Some(bar) => {
-            bar.visualizer_tick()?;
+            let peak = bar.visualizer_tick()?;
             if let Some(lw) = &app.live_wallpaper {
-                lw.set_audio_peak(bar.audio_peak());
+                lw.set_audio_peak(peak);
             }
             Ok(())
         }
@@ -881,6 +882,16 @@ pub fn menu_bar_tick() {
     });
 }
 
+pub fn menu_bar_clock_tick() {
+    with_app("reloj barra superior", |app| {
+        if let Some(bar) = &mut app.menubar {
+            bar.clock_tick(&app.gfx)?;
+        }
+        app.take_bar_cue();
+        Ok(())
+    });
+}
+
 pub fn menu_bar_appbar_pos_changed() {
     with_app("reserva de barra superior", |app| {
         if let Some(bar) = &mut app.menubar {
@@ -942,6 +953,7 @@ pub fn widget_context_menu(hwnd: HWND) {
         if let Some(widgets) = &mut app.widgets {
             widgets.on_context_menu(&app.gfx, hwnd)?;
         }
+        app.sync_widget_timer();
         Ok(())
     });
 }
@@ -951,6 +963,7 @@ pub fn widget_dismiss_overlay() {
         if let Some(widgets) = &mut app.widgets {
             widgets.dismiss_overlay();
         }
+        app.sync_widget_timer();
         Ok(())
     });
 }
@@ -1127,10 +1140,13 @@ impl WinKeyState {
     ) -> WinKeyAction {
         let is_win = vk == u32::from(VK_LWIN.0) || vk == u32::from(VK_RWIN.0);
         if injected {
-            // Another hook/IME (e.g. UniKey) may re-inject shortcut keys like `E`
-            // during `Win+E`. Ignore our own `VK_MASK` and Win keys, but still
-            // mark `other_key` so releasing `Win` never toggles Start Menu.
-            if self.win_down && !is_win && !Self::is_modifier(vk) && vk != u32::from(VK_MASK) {
+            // Another hook/IME (e.g. UniKey, RustyFiles, PowerToys) may re-inject
+            // shortcut keys like `E` or inject a mask key (`0xE8`) after swallowing
+            // a `Win+<key>` combo. Our own `VK_MASK` is only sent after `win_down`
+            // is cleared on Win-up (or after `other_key` is already set on Win+D),
+            // so any non-Win, non-modifier injected key while `win_down` is true
+            // disqualifies a lone Win tap.
+            if self.win_down && !is_win && !Self::is_modifier(vk) {
                 self.other_key = true;
             }
             return WinKeyAction::Pass;
@@ -2102,6 +2118,7 @@ pub(super) unsafe extern "system" fn wndproc(
             app.set_moving(false);
             Ok(())
         }),
+        VIDEO_CHANGED => with_app("vídeo en reproducción", App::on_video_changed),
         WM_LBUTTONDOWN => with_app("pulsación", App::on_press),
         WM_LBUTTONUP => with_app_then("clic", App::on_release),
         WM_MBUTTONUP => with_app_then("clic central", App::on_middle_click),
@@ -2235,6 +2252,12 @@ pub(super) unsafe extern "system" fn wndproc(
             with_app("Alt+Tab", App::check_task_switcher);
         }
         WM_TIMER if w.0 == FULLSCREEN_TIMER => {
+            // SAFETY: `hwnd` is this live window on its owning UI thread; always
+            // cancel on the exact HWND that fired (`self.visual` or `self.input`).
+            // `update_fullscreen()` re-arms the 3s recheck on `self.input` if needed.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), FULLSCREEN_TIMER);
+            }
             with_app("pantalla completa", |app| {
                 app.update_fullscreen()?;
                 if app.config.dock_displays == muelle_config::DockDisplays::PerMonitor {
@@ -2266,6 +2289,7 @@ pub(super) unsafe extern "system" fn wndproc(
                 if let Some(widgets) = &mut app.widgets {
                     widgets.tick(&app.gfx)?;
                 }
+                app.sync_widget_timer();
                 Ok(())
             });
         }
@@ -2274,6 +2298,7 @@ pub(super) unsafe extern "system" fn wndproc(
                 if let Some(widgets) = &mut app.widgets {
                     widgets.toggle_overlay();
                 }
+                app.sync_widget_timer();
                 Ok(())
             });
         }
@@ -2741,6 +2766,45 @@ mod backdrop_tests {
         );
         assert_eq!(
             st.handle(vk_e, false, true, false, true, true, false, no_mods, true),
+            WinKeyAction::Pass
+        );
+        assert_eq!(
+            st.handle(lwin, false, true, false, true, true, false, no_mods, false),
+            WinKeyAction::Pass
+        );
+
+        // Win+E where an upstream hook swallows E and injects VK_MASK (0xE8)
+        // while Win is held: Win up must not open Start Menu
+        assert_eq!(
+            st.handle(lwin, true, false, false, true, true, false, no_mods, false),
+            WinKeyAction::Pass
+        );
+        assert_eq!(
+            st.handle(
+                u32::from(VK_MASK),
+                true,
+                false,
+                true,
+                true,
+                true,
+                false,
+                no_mods,
+                true
+            ),
+            WinKeyAction::Pass
+        );
+        assert_eq!(
+            st.handle(
+                u32::from(VK_MASK),
+                false,
+                true,
+                true,
+                true,
+                true,
+                false,
+                no_mods,
+                true
+            ),
             WinKeyAction::Pass
         );
         assert_eq!(

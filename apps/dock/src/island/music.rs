@@ -51,8 +51,12 @@ pub(crate) fn track_accent_color(track: &Track, light: bool) -> Color {
     }
 }
 
+const SILENCE_PEAK: f32 = 0.002;
+const SILENCE_TICKS: u8 = 16;
+const HEIGHT_EPSILON: f32 = 0.15;
+
 /// Retained DirectComposition geometries for the 4 compact equalizer bars.
-/// Updated at ~25 Hz from live WASAPI output peak with zero visual-tree rebuilds.
+/// Updated at ~20 Hz from live WASAPI output peak with zero visual-tree rebuilds.
 pub(crate) struct VisualizerControls {
     bars: [CompositionRoundedRectangleGeometry; 4],
     bar_width: f32,
@@ -60,11 +64,27 @@ pub(crate) struct VisualizerControls {
     max_height: f32,
     phase: f32,
     smoothed_peak: f32,
+    last_heights: [f32; 4],
+    silent_ticks: u8,
 }
 
 impl VisualizerControls {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.silent_ticks >= SILENCE_TICKS && self.smoothed_peak == 0.0
+    }
+
     pub(crate) fn update(&mut self, peak: f32, playing: bool) -> Result<()> {
-        let target = if playing {
+        let audible = playing && peak >= SILENCE_PEAK;
+        if audible {
+            self.silent_ticks = 0;
+        } else if playing {
+            self.silent_ticks = self.silent_ticks.saturating_add(1);
+        } else {
+            self.silent_ticks = SILENCE_TICKS;
+        }
+        let active = playing && self.silent_ticks < SILENCE_TICKS;
+
+        let target = if active {
             // Boost quiet signals gently so normal listening volume dances visibly.
             (peak.clamp(0.0, 1.0).powf(0.65)).max(0.14)
         } else {
@@ -76,28 +96,33 @@ impl VisualizerControls {
             0.25
         };
         self.smoothed_peak += (target - self.smoothed_peak) * alpha;
-        if playing {
-            self.phase = (self.phase + 0.42) % std::f32::consts::TAU;
+        if !active && self.smoothed_peak < 0.005 {
+            self.smoothed_peak = 0.0;
+        }
+        let moving = active || self.smoothed_peak > 0.0;
+        if moving {
+            // 0.525 at 20 Hz matches the former 0.42 step at 25 Hz.
+            self.phase = (self.phase + 0.525) % std::f32::consts::TAU;
         }
         let span = (self.max_height - self.min_height).max(1.0);
         let weights = [0.78_f32, 1.0, 0.88, 0.68];
         let phase_offsets = [0.0_f32, 1.35, 2.55, 3.85];
 
         for (i, bar) in self.bars.iter().enumerate() {
-            let h = if playing {
+            let h = if moving {
                 let wave = 0.55 + 0.45 * (self.phase + phase_offsets[i]).sin().abs();
                 (self.min_height + span * self.smoothed_peak * weights[i] * wave)
                     .clamp(self.min_height, self.max_height)
             } else {
                 self.min_height
             };
+            if (h - self.last_heights[i]).abs() < HEIGHT_EPSILON {
+                continue;
+            }
+            self.last_heights[i] = h;
             let y = (self.max_height - h) / 2.0;
             bar.SetSize(Vector2::new(self.bar_width, h))?;
             bar.SetOffset(Vector2::new(0.0, y))?;
-            bar.SetCornerRadius(Vector2::new(
-                self.bar_width / 2.0,
-                (self.bar_width / 2.0).min(h / 2.0),
-            ))?;
         }
         Ok(())
     }
@@ -152,6 +177,8 @@ fn build_visualizer_bars(
         max_height,
         phase: 0.0,
         smoothed_peak: if playing { 0.35 } else { 0.0 },
+        last_heights: [0.0; 4],
+        silent_ticks: 0,
     };
     controls.update(if playing { 0.35 } else { 0.0 }, playing)?;
     Ok(controls)

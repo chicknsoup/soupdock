@@ -15,7 +15,7 @@ use std::{
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use muelle_config::{LiveWallpaperConfig, LiveWallpaperDisplays, LiveWallpaperMode};
@@ -220,7 +220,7 @@ impl ActiveRuntime {
         let engine = match config.mode {
             LiveWallpaperMode::Shader => {
                 let d3d = D3dDevice::new()?;
-                let shader = ShaderEngine::new(&d3d.device)?;
+                let shader = ShaderEngine::new(&d3d.device, &d3d.context)?;
                 let mut surfaces = Vec::with_capacity(displays.len());
                 for (win, &disp) in windows.iter().zip(displays.iter()) {
                     let surface = d3d.create_swapchain(win.hwnd, disp.width(), disp.height())?;
@@ -285,6 +285,10 @@ fn worker_main(
     let mut runtime: Option<ActiveRuntime> = None;
     let mut needs_rebuild = config.is_active();
     let mut shader_time: f64 = 0.0;
+    // Moon orbital progress `[0.0, 1.0)` across the entire multi-monitor span.
+    // Starts at 22% so the moon is immediately visible in the upper sky on launch,
+    // then drifts very slowly (~60 minutes per full multi-monitor crossing).
+    let mut moon_progress: f64 = 0.22;
     let mut smoothed_audio: f32 = 0.0;
     let mut last_tick = Instant::now();
     let mut last_pause_scan = Instant::now() - Duration::from_secs(10);
@@ -360,6 +364,9 @@ fn worker_main(
                             .or_else(|| rt.displays.first())
                             .map_or(1080.0, |d| d.height() as f32)
                             .max(1.0);
+                        let moon_pos =
+                            compute_moon_world_pos(&rt.displays, ref_height, moon_progress);
+                        let moon_phase = current_lunar_phase();
                         for (idx, (surface, _, rendered)) in surfaces.iter_mut().enumerate() {
                             let (monitor_offset, display_index) =
                                 rt.displays
@@ -385,6 +392,9 @@ fn worker_main(
                                 monitor_offset,
                                 display_index,
                                 _pad: 0.0,
+                                moon_pos,
+                                moon_phase,
+                                _pad2: 0.0,
                             };
                             if shader
                                 .render(&d3d.context, surface, config.shader_preset, params)
@@ -424,11 +434,8 @@ fn worker_main(
         let dt = (now - last_tick).as_secs_f32().clamp(0.0, 0.1);
         last_tick = now;
 
-        // Re-evaluate per-monitor pause state (slower in Video mode for ~0% CPU).
-        let pause_interval = match rt.engine {
-            EngineRuntime::Video { .. } => Duration::from_millis(750),
-            EngineRuntime::Shader { .. } => Duration::from_millis(400),
-        };
+        // Re-evaluate per-monitor pause state once per second to keep DWM IPC minimal.
+        let pause_interval = Duration::from_millis(1000);
         if now.duration_since(last_pause_scan) >= pause_interval {
             last_pause_scan = now;
             let states = evaluate_pause_states(&rt.displays, &config);
@@ -485,6 +492,8 @@ fn worker_main(
                         // Accumulate in f64 and wrap every 2 hours so `u_time` keeps
                         // sub-millisecond f32 precision across multi-day uptimes.
                         shader_time = (shader_time + f64::from(dt) * speed) % 7200.0;
+                        moon_progress =
+                            (moon_progress + f64::from(dt) * speed / MOON_CROSSING_SECS) % 1.0;
                     }
 
                     let target_audio = if config.audio_reactive {
@@ -514,6 +523,8 @@ fn worker_main(
                         .or_else(|| rt.displays.first())
                         .map_or(1080.0, |d| d.height() as f32)
                         .max(1.0);
+                    let moon_pos = compute_moon_world_pos(&rt.displays, ref_height, moon_progress);
+                    let moon_phase = current_lunar_phase();
 
                     let mut render_failed = false;
                     for (idx, (surface, paused, rendered)) in surfaces.iter_mut().enumerate() {
@@ -544,6 +555,9 @@ fn worker_main(
                             monitor_offset,
                             display_index,
                             _pad: 0.0,
+                            moon_pos,
+                            moon_phase,
+                            _pad2: 0.0,
                         };
                         match shader.render(&d3d.context, surface, config.shader_preset, params) {
                             Ok(()) => *rendered = true,
@@ -567,7 +581,9 @@ fn worker_main(
                 let frame_budget = if any_active {
                     Duration::from_secs_f64(1.0 / f64::from(config.fps_cap.clamp(15, 60)))
                 } else {
-                    Duration::from_millis(200)
+                    pause_interval
+                        .saturating_sub(now.duration_since(last_pause_scan))
+                        .max(Duration::from_millis(50))
                 };
                 let elapsed = Instant::now().saturating_duration_since(now);
                 if let Some(remaining) = frame_budget.checked_sub(elapsed) {
@@ -658,5 +674,124 @@ fn pump_messages() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+/// Duration (in seconds at 100% shader speed) for the Moon to drift across the
+/// entire multi-monitor panoramic span (~60 minutes).
+const MOON_CROSSING_SECS: f64 = 3600.0;
+
+/// Astronomical New Moon (Sóc) reference epoch: 2000-01-06 18:14:00 UTC.
+const NEW_MOON_EPOCH_UNIX: f64 = 947_182_440.0;
+
+/// Mean synodic lunar month in seconds (29.530588853 days), matching the
+/// East Asian / Vietnamese Lunar Calendar cycle.
+const SYNODIC_MONTH_SECS: f64 = 29.530_588_853 * 86_400.0;
+
+/// Returns the current synodic lunar phase in `[0.0, 1.0)`:
+/// `0.0` = New Moon (Mùng 1 / Sóc), `0.25` = First Quarter, `0.5` = Full Moon (Rằm 15),
+/// `0.75` = Last Quarter.
+fn compute_lunar_phase(unix_secs: f64) -> f32 {
+    let cycles = (unix_secs - NEW_MOON_EPOCH_UNIX) / SYNODIC_MONTH_SECS;
+    cycles.rem_euclid(1.0) as f32
+}
+
+fn current_lunar_phase() -> f32 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    compute_lunar_phase(secs)
+}
+
+/// Computes the single panoramic world-space position (`pw`) of the Moon across
+/// all active displays for a normalized traversal `progress` in `[0.0, 1.0)`.
+fn compute_moon_world_pos(displays: &[DisplayInfo], ref_height: f32, progress: f64) -> [f32; 2] {
+    if displays.is_empty() {
+        return [0.0, -0.25];
+    }
+
+    let ref_h = ref_height.max(1.0);
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for disp in displays {
+        let cx = (f64::from(disp.rect.left + disp.rect.right) * 0.5) as f32 / ref_h;
+        let cy = (f64::from(disp.rect.top + disp.rect.bottom) * 0.5) as f32 / ref_h;
+        let half_w = (disp.width() as f32 / disp.height().max(1) as f32) * 0.5;
+        min_x = min_x.min(cx - half_w);
+        max_x = max_x.max(cx + half_w);
+        min_y = min_y.min(cy - 0.5);
+        max_y = max_y.max(cy + 0.5);
+    }
+
+    // Margin larger than moon radius + halo so it enters and exits smoothly off-screen.
+    let margin = 0.26;
+    let u = progress.rem_euclid(1.0) as f32;
+    let x = (min_x - margin) + ((max_x + margin) - (min_x - margin)) * u;
+
+    // Gentle celestial arc in the upper sky (in HLSL, smaller y is higher on screen).
+    let sky_h = (max_y - min_y).clamp(0.5, 1.5);
+    let y_edge = min_y + sky_h * 0.34;
+    let y_peak = min_y + sky_h * 0.16;
+    let arc = 4.0 * u * (1.0 - u);
+    let y = y_edge - (y_edge - y_peak) * arc;
+
+    [x, y]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn lunar_phase_matches_known_new_and_full_moons() {
+        // Reference New Moon: 2000-01-06 18:14:00 UTC
+        assert!(compute_lunar_phase(NEW_MOON_EPOCH_UNIX) < 0.001);
+        // Half synodic month later -> Full Moon (~0.5)
+        let full = compute_lunar_phase(NEW_MOON_EPOCH_UNIX + SYNODIC_MONTH_SECS * 0.5);
+        assert!((full - 0.5).abs() < 0.001);
+        // Known New Moon: 2024-02-09 22:59:00 UTC (Tết Giáp Thìn / Mùng 1)
+        let tet_2024 = compute_lunar_phase(1_707_519_540.0);
+        assert!(tet_2024 < 0.02 || tet_2024 > 0.98, "got {tet_2024}");
+    }
+
+    #[test]
+    fn moon_world_pos_spans_multiple_monitors_smoothly() {
+        let displays = [
+            DisplayInfo {
+                hmonitor: 1,
+                rect: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                is_primary: true,
+            },
+            DisplayInfo {
+                hmonitor: 2,
+                rect: RECT {
+                    left: 1920,
+                    top: 0,
+                    right: 3840,
+                    bottom: 1080,
+                },
+                is_primary: false,
+            },
+        ];
+        let start = compute_moon_world_pos(&displays, 1080.0, 0.0);
+        let mid = compute_moon_world_pos(&displays, 1080.0, 0.5);
+        let end = compute_moon_world_pos(&displays, 1080.0, 0.999);
+
+        // Enters off-screen left, crosses seam (~1.7778) at mid, exits off-screen right (~3.5556)
+        assert!(start[0] < 0.0);
+        assert!((mid[0] - 1920.0 / 1080.0).abs() < 0.02);
+        assert!(end[0] > 3840.0 / 1080.0);
+        // Higher in the sky at zenith than at edges
+        assert!(mid[1] < start[1]);
+        assert!(mid[1] < end[1]);
     }
 }

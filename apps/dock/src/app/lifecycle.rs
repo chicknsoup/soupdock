@@ -34,12 +34,12 @@ use windows::{
                 CreateWindowExW, DispatchMessageW, EVENT_OBJECT_CLOAKED,
                 EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-                FindWindowW, GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PM_REMOVE,
-                PeekMessageW, PostMessageW, RegisterClassW, RegisterShellHookWindow,
-                RegisterWindowMessageW, SetTimer, TranslateMessage, WINDOW_EX_STYLE,
-                WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_QUIT, WNDCLASSW,
-                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                FindWindowW, GetMessageW, GetWindowThreadProcessId, IDC_ARROW, KillTimer,
+                LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW,
+                RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, TranslateMessage,
+                WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_QUIT,
+                WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
@@ -50,11 +50,11 @@ use crate::{assets::Visuals, drop::DropTarget, gfx::Gfx, strings, thumbnails::Th
 
 use super::{
     APP, APPBAR_CALLBACK, ASSETS_READY, App, BIN_CHANGED, CLOAK_HOOK, CONFIG_CHANGED, DROP_WINDOW,
-    FOREGROUND_HOOK, HOVER_OMEGA, LAST_FRONT, LAUNCH_BOUNCE_LIMIT, LOCATION_HOOK, MAIN_WINDOW,
-    MAX_SNAPSHOTS, MINIMIZE_HOOK, MOVESIZE_HOOK, Outside, PINS_CHANGED, PREPARE_MINIMIZE,
-    PreviewOrder, SHELL_HOOK, SYNC_DELAY_MS, SYNC_TIMER, TASKBAR_CREATED, TASKBAR_DELAY_MS,
-    TASKBAR_MAX_ATTEMPTS, TASKBAR_PREFS_CHANGED, TASKBAR_TAKEN, TASKBAR_TIMER, UPDATE_AFTER_START,
-    UPDATE_EVERY, UPDATE_RETRY, UPDATE_TIMER, WINDOW_CLASS,
+    FOREGROUND_HOOK, HOVER_OMEGA, LAST_FRONT, LAUNCH_BOUNCE_LIMIT, LOCATION_HOOK,
+    LOCATION_HOOK_THREAD, MAIN_WINDOW, MAX_SNAPSHOTS, MINIMIZE_HOOK, MOVESIZE_HOOK, Outside,
+    PINS_CHANGED, PREPARE_MINIMIZE, PreviewOrder, SHELL_HOOK, SYNC_DELAY_MS, SYNC_TIMER,
+    TASKBAR_CREATED, TASKBAR_DELAY_MS, TASKBAR_MAX_ATTEMPTS, TASKBAR_PREFS_CHANGED, TASKBAR_TAKEN,
+    TASKBAR_TIMER, UPDATE_AFTER_START, UPDATE_EVERY, UPDATE_RETRY, UPDATE_TIMER, WINDOW_CLASS,
     events::{on_win_event, wndproc},
     feedback::query_bin_in_background,
     millis,
@@ -85,6 +85,50 @@ pub(super) unsafe extern "system" fn on_console_ctrl(event: u32) -> BOOL {
 
 pub(super) fn main_window() -> HWND {
     HWND(MAIN_WINDOW.load(Ordering::Relaxed) as *mut _)
+}
+
+/// Scopes `EVENT_OBJECT_LOCATIONCHANGE` to the thread owning `hwnd` so the
+/// kernel filters out cursor/caret/child-window noise from every other thread.
+pub(super) fn rebind_location_hook(hwnd: HWND) {
+    let thread_id = if hwnd.0.is_null() {
+        0
+    } else {
+        // SAFETY: Read-only thread query for a window handle.
+        unsafe { GetWindowThreadProcessId(hwnd, None) }
+    };
+    let prev_thread = LOCATION_HOOK_THREAD.load(Ordering::Relaxed);
+    let prev_hook = LOCATION_HOOK.load(Ordering::Relaxed);
+    if thread_id == prev_thread && (thread_id == 0 || prev_hook != 0) {
+        return;
+    }
+    if prev_hook != 0 {
+        // SAFETY: Unhooking a handle created on this same UI thread.
+        unsafe {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(prev_hook as *mut _));
+        }
+        LOCATION_HOOK.store(0, Ordering::Relaxed);
+    }
+    if thread_id == 0 {
+        LOCATION_HOOK_THREAD.store(0, Ordering::Relaxed);
+        return;
+    }
+    // SAFETY: Out-of-context hook delivered on this UI thread's message loop.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(on_win_event),
+            0,
+            thread_id,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    LOCATION_HOOK.store(hook.0 as isize, Ordering::Relaxed);
+    LOCATION_HOOK_THREAD.store(
+        if hook.0.is_null() { 0 } else { thread_id },
+        Ordering::Relaxed,
+    );
 }
 
 /// `true` if the dock already lists the window `hwnd`.
@@ -222,6 +266,11 @@ pub fn run() -> Result<()> {
             taskbar_attempts: 0,
             fullscreen: false,
             smart_hidden: false,
+            video_hidden: false,
+            video_screens: Vec::new(),
+            video_watch: config
+                .hide_on_video
+                .then(|| crate::video::Watch::start(input, super::VIDEO_CHANGED)),
             moving_since: None,
             roster,
             tracker: WindowTracker::default(),
@@ -282,6 +331,7 @@ pub fn run() -> Result<()> {
             tray_host: None,
             tray_menu: None,
             pinned_tray_lingering: None,
+            pinned_tray_cache: None,
             calendar: None,
             start_menu: None,
             start_menu_catalog: Vec::new(),
@@ -365,12 +415,7 @@ pub fn run() -> Result<()> {
         ) {
             Ok(host) => {
                 app.widgets = Some(host);
-                SetTimer(
-                    Some(input),
-                    super::WIDGET_TICK_TIMER,
-                    super::WIDGET_TICK_MS,
-                    None,
-                );
+                app.sync_widget_timer();
             }
             Err(error) => eprintln!("muelle: widgets: {error:#}"),
         }
@@ -420,16 +465,6 @@ pub fn run() -> Result<()> {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         FOREGROUND_HOOK.store(foreground_hook.0 as isize, Ordering::Relaxed);
-        let location_hook = SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
-            None,
-            Some(on_win_event),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-        LOCATION_HOOK.store(location_hook.0 as isize, Ordering::Relaxed);
         let movesize_hook = SetWinEventHook(
             EVENT_SYSTEM_MOVESIZEEND,
             EVENT_SYSTEM_MOVESIZEEND,
@@ -440,7 +475,9 @@ pub fn run() -> Result<()> {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         MOVESIZE_HOOK.store(movesize_hook.0 as isize, Ordering::Relaxed);
-        LAST_FRONT.store(tracker::foreground_window(), Ordering::Relaxed);
+        let initial_front = tracker::foreground_window();
+        LAST_FRONT.store(initial_front, Ordering::Relaxed);
+        rebind_location_hook(HWND(initial_front as *mut _));
         let target: IDropTarget = DropTarget.into();
         RegisterDragDrop(input, &target)?;
         DROP_WINDOW.store(input.0 as isize, Ordering::Relaxed);
@@ -482,8 +519,12 @@ pub fn run() -> Result<()> {
             &LOCATION_HOOK,
             &MOVESIZE_HOOK,
         ] {
-            let _ = UnhookWinEvent(HWINEVENTHOOK(hook.load(Ordering::Relaxed) as *mut _));
+            let handle = hook.swap(0, Ordering::Relaxed);
+            if handle != 0 {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(handle as *mut _));
+            }
         }
+        LOCATION_HOOK_THREAD.store(0, Ordering::Relaxed);
     }
     let taking_over = APP.with_borrow_mut(|app| {
         app.as_mut().and_then(|app| {

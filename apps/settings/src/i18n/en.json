@@ -225,6 +225,8 @@
   "dockHidingVisibleHint": "The Dock stays in view.",
   "dockHidingAutomaticHint": "Appears when you rest the pointer at its edge.",
   "dockHidingIntelligentHint": "Hides when the active window overlaps it.",
+  "dockHideOnVideo": "Hide while watching video",
+  "dockHideOnVideoHint": "Automatically hides the dock on the display where a video is playing.",
   "wallpaperGalleryTitle": "Wallpapers",
   "wallpaperApplyLabel": "Use {name} as wallpaper",
   "wallpaperApplying": "Preparing wallpaper…",

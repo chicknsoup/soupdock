@@ -72,7 +72,9 @@ impl App {
     pub(super) fn hide_if_unused(&mut self) -> Result<()> {
         // One decision for timer, settings and overlap changes. Automatic
         // hiding wins; intelligent hiding matters only in its absence.
-        let hidden = self.config.auto_hide || (self.config.smart_hide && self.smart_hidden);
+        let hidden = self.config.auto_hide
+            || (self.config.smart_hide && self.smart_hidden)
+            || (self.config.hide_on_video && self.video_hidden);
         if hidden
             && (self.mascot.is_some()
                 || self.weather_holds_open()
@@ -309,6 +311,7 @@ impl App {
             self.amount = Spring::at(0.0, HOVER_OMEGA);
             self.slide = Spring::at(1.0, self.config.dock_auto_hide_speed.omega());
             self.fullscreen = false;
+            self.video_hidden = self.config.hide_on_video && self.video_screens.contains(&screen);
             super::events::set_keyboard_hook_fullscreen(false);
             crate::title_bar_hook::set_fullscreen(false);
             // Windows moves the window at once but shows its new content a
@@ -418,6 +421,42 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn on_video_changed(&mut self) -> Result<()> {
+        self.video_screens = self
+            .video_watch
+            .as_ref()
+            .map(crate::video::Watch::screens)
+            .unwrap_or_default();
+        self.update_video_hiding()
+    }
+
+    /// Applies per-monitor video hiding to the primary dock and each secondary
+    /// dock independently, leaving docks on other displays untouched.
+    pub(super) fn update_video_hiding(&mut self) -> Result<()> {
+        let enabled = self.config.hide_on_video;
+        let primary_video = enabled
+            && self
+                .dock_monitor()
+                .is_some_and(|monitor| self.video_screens.contains(&monitor.screen));
+        let mut changed = false;
+        if primary_video != self.video_hidden {
+            self.video_hidden = primary_video;
+            self.hide_if_unused()?;
+            changed = true;
+        }
+        for dock in &mut self.secondary_docks {
+            let on_this_display = enabled && self.video_screens.contains(&dock.screen);
+            if dock.set_hidden_by_video(on_this_display) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.last_frame = Instant::now();
+            self.render()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn update_fullscreen(&mut self) -> Result<()> {
         // The window in front is where the user works: note where it is now.
         let front = tracker::foreground_window();
@@ -475,11 +514,20 @@ impl App {
                 }
             }
         }
+        let mut secondary_fullscreen = false;
+        for dock in &mut self.secondary_docks {
+            let full = tracker::foreground_is_fullscreen(dock.screen);
+            secondary_fullscreen |= full;
+            dock.set_hidden_by_fullscreen(full);
+        }
         // Windows sometimes omits the shell event when a full-screen app
         // closes or switches desktops. Poll only while our UI is hidden.
         // SAFETY: `self.input` is a live window on this UI thread.
         unsafe {
-            if fullscreen || ((bar_fullscreen || mirror_fullscreen) && self.menubar.is_some()) {
+            if fullscreen
+                || secondary_fullscreen
+                || ((bar_fullscreen || mirror_fullscreen) && self.menubar.is_some())
+            {
                 SetTimer(
                     Some(self.input),
                     FULLSCREEN_TIMER,
@@ -516,7 +564,10 @@ impl App {
                 return Err(error);
             }
         }
-        if !fullscreen && (!bar_fullscreen || self.menubar.is_none()) {
+        if !fullscreen
+            && !secondary_fullscreen
+            && (!(bar_fullscreen || mirror_fullscreen) || self.menubar.is_none())
+        {
             // SAFETY: This UI thread owns the timer.
             unsafe {
                 let _ = KillTimer(Some(self.input), FULLSCREEN_TIMER);

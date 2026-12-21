@@ -126,6 +126,35 @@ unsafe extern "system" fn scan_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             return BOOL(1);
         }
 
+        // Cheap user32 geometry/state pre-filter before any DWM IPC.
+        // `GetWindowRect` is always a superset of `DWMWA_EXTENDED_FRAME_BOUNDS`
+        // (it includes invisible drop-shadow borders), so rejecting windows that
+        // cannot pause any unpaused display never produces false negatives.
+        let mut rough_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rough_rect).is_err()
+            || rough_rect.right <= rough_rect.left
+            || rough_rect.bottom <= rough_rect.top
+        {
+            return BOOL(1);
+        }
+
+        let zoomed = IsZoomed(hwnd).as_bool();
+        let could_pause = ctx.displays.iter().enumerate().any(|(idx, display)| {
+            !ctx.paused[idx]
+                && ((ctx.pause_on_fullscreen && covers_display(rough_rect, display.rect))
+                    || (ctx.pause_on_maximized
+                        && zoomed
+                        && overlaps_mostly(rough_rect, display.rect)))
+        });
+        if !could_pause {
+            return BOOL(1);
+        }
+
+        // Skip shell desktop & taskbar windows (cheap user32 class check).
+        if is_shell_window(hwnd, rough_rect) {
+            return BOOL(1);
+        }
+
         // Skip DWM-cloaked windows (other virtual desktops, hidden UWP frames).
         let mut cloaked: u32 = 0;
         if DwmGetWindowAttribute(
@@ -140,17 +169,10 @@ unsafe extern "system" fn scan_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             return BOOL(1);
         }
 
-        // Skip shell desktop & taskbar windows.
-        if is_shell_window(hwnd) {
-            return BOOL(1);
-        }
-
-        let rect = window_bounds(hwnd);
+        let rect = window_bounds(hwnd, rough_rect);
         if rect.right <= rect.left || rect.bottom <= rect.top {
             return BOOL(1);
         }
-
-        let zoomed = IsZoomed(hwnd).as_bool();
 
         for (idx, display) in ctx.displays.iter().enumerate() {
             if ctx.paused[idx] {
@@ -169,7 +191,7 @@ unsafe extern "system" fn scan_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-unsafe fn is_shell_window(hwnd: HWND) -> bool {
+unsafe fn is_shell_window(hwnd: HWND, rough_rect: RECT) -> bool {
     let mut buf = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
     if len == 0 {
@@ -184,20 +206,18 @@ unsafe fn is_shell_window(hwnd: HWND) -> bool {
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"
             | "ApplicationFrameWindow"
-    ) && !unsafe { is_real_app_frame(hwnd, &name) }
+    ) && !is_real_app_frame(rough_rect, &name)
 }
 
-unsafe fn is_real_app_frame(hwnd: HWND, class_name: &str) -> bool {
+fn is_real_app_frame(rect: RECT, class_name: &str) -> bool {
     // UWP apps (Settings, Store, etc.) use ApplicationFrameWindow; only treat
     // them as real windows if they aren't tiny/empty.
-    if class_name != "ApplicationFrameWindow" {
-        return false;
-    }
-    let rect = unsafe { window_bounds(hwnd) };
-    (rect.right - rect.left) > 200 && (rect.bottom - rect.top) > 200
+    class_name == "ApplicationFrameWindow"
+        && (rect.right - rect.left) > 200
+        && (rect.bottom - rect.top) > 200
 }
 
-unsafe fn window_bounds(hwnd: HWND) -> RECT {
+unsafe fn window_bounds(hwnd: HWND, fallback: RECT) -> RECT {
     let mut rect = RECT::default();
     let ok = unsafe {
         DwmGetWindowAttribute(
@@ -208,10 +228,7 @@ unsafe fn window_bounds(hwnd: HWND) -> RECT {
         )
         .is_ok()
     };
-    if !ok {
-        let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
-    }
-    rect
+    if ok { rect } else { fallback }
 }
 
 /// True if `win` completely covers `display` (fullscreen game / borderless video).

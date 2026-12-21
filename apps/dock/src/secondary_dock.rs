@@ -76,6 +76,8 @@ struct BuiltStage {
     entries: Vec<Entry>,
     visual_rect: RECT,
     input_rect: RECT,
+    edge_rect: RECT,
+    slide_distance: f32,
 }
 
 /// One dock instance living on a non-primary display.
@@ -93,7 +95,9 @@ pub struct SecondaryDock {
     hovered: Option<usize>,
     cursor: f32,
     amount: Spring,
+    slide: Spring,
     hidden_by_fullscreen: bool,
+    hidden_by_video: bool,
     hide_label: bool,
 }
 
@@ -136,7 +140,9 @@ impl SecondaryDock {
             hovered: None,
             cursor: 0.0,
             amount: Spring::at(0.0, HOVER_OMEGA),
+            slide: Spring::at(0.0, muelle_config::DockAutoHideSpeed::Normal.omega()),
             hidden_by_fullscreen: false,
+            hidden_by_video: false,
             hide_label: false,
         })
     }
@@ -218,6 +224,32 @@ impl SecondaryDock {
         }
     }
 
+    pub fn set_slide_omega(&mut self, omega: f32) {
+        self.slide.omega = omega;
+    }
+
+    pub fn set_hidden_by_fullscreen(&mut self, hidden: bool) {
+        if self.hidden_by_fullscreen != hidden {
+            self.hidden_by_fullscreen = hidden;
+            self.apply_visibility();
+        }
+    }
+
+    /// Slides this secondary dock out of view when a video plays on its monitor,
+    /// keeping a thin edge strip so hovering still reveals it.
+    pub fn set_hidden_by_video(&mut self, hidden: bool) -> bool {
+        if self.hidden_by_video == hidden {
+            return false;
+        }
+        self.hidden_by_video = hidden;
+        if !self.hovering {
+            self.slide.target = if hidden { 1.0 } else { 0.0 };
+            self.apply_visibility();
+            let _ = self.render();
+        }
+        true
+    }
+
     fn apply_visibility(&self) {
         let Some(stage) = &self.stage else {
             return;
@@ -226,6 +258,11 @@ impl SecondaryDock {
             SWP_NOACTIVATE | SWP_HIDEWINDOW
         } else {
             SWP_NOACTIVATE | SWP_SHOWWINDOW
+        };
+        let input_rect = if !self.hovering && self.slide.target == 1.0 {
+            stage.edge_rect
+        } else {
+            stage.input_rect
         };
         // SAFETY: Moves/shows our own owned HWNDs without activating.
         unsafe {
@@ -241,10 +278,10 @@ impl SecondaryDock {
             let _ = SetWindowPos(
                 self.input,
                 Some(HWND_TOPMOST),
-                stage.input_rect.left,
-                stage.input_rect.top,
-                stage.input_rect.right - stage.input_rect.left,
-                stage.input_rect.bottom - stage.input_rect.top,
+                input_rect.left,
+                input_rect.top,
+                input_rect.right - input_rect.left,
+                input_rect.bottom - input_rect.top,
                 flags,
             );
         }
@@ -363,6 +400,27 @@ impl SecondaryDock {
             room,
         );
         let input_rect = zone(side_growth, rise + px(8.0), side_growth, margin);
+        let strip = (4.0 * scale).round().max(2.0) as i32;
+        let edge_rect = match edge {
+            DockEdge::Bottom => RECT {
+                left: input_rect.left,
+                top: (screen.bottom - strip).max(screen.top),
+                right: input_rect.right,
+                bottom: screen.bottom,
+            },
+            DockEdge::Left => RECT {
+                left: screen.left,
+                top: input_rect.top,
+                right: (screen.left + strip).min(screen.right),
+                bottom: input_rect.bottom,
+            },
+            DockEdge::Right => RECT {
+                left: (screen.right - strip).max(screen.left),
+                top: input_rect.top,
+                right: screen.right,
+                bottom: input_rect.bottom,
+            },
+        };
         let window_frame = DockFrame::new(
             edge,
             (
@@ -422,6 +480,7 @@ impl SecondaryDock {
             appbar.reserve(ab_edge, screen, thickness);
         }
 
+        let slide_distance = dock.height + margin + room;
         self.stage = Some(BuiltStage {
             dock,
             magnifier,
@@ -430,6 +489,8 @@ impl SecondaryDock {
             entries,
             visual_rect,
             input_rect,
+            edge_rect,
+            slide_distance,
         });
         self.apply_visibility();
         self.render()
@@ -437,12 +498,13 @@ impl SecondaryDock {
 
     pub fn tick(&mut self, dt: f32) -> bool {
         self.amount.step(dt);
+        self.slide.step(dt);
         let _ = self.render();
-        !self.amount.is_settled()
+        !self.amount.is_settled() || !self.slide.is_settled()
     }
 
     pub fn is_animating(&self) -> bool {
-        !self.amount.is_settled()
+        !self.amount.is_settled() || !self.slide.is_settled()
     }
 
     fn render(&self) -> Result<()> {
@@ -466,7 +528,7 @@ impl SecondaryDock {
             lifts: &lifts,
             drag: None,
             target: None,
-            slide: 0.0,
+            slide: self.slide.value * stage.slide_distance,
             snap,
         })
     }
@@ -478,6 +540,10 @@ impl SecondaryDock {
                 if !self.hovering {
                     self.hovering = true;
                     self.amount.target = 1.0;
+                    if self.slide.target != 0.0 {
+                        self.slide.target = 0.0;
+                        self.apply_visibility();
+                    }
                     // SAFETY: Standard Win32 mouse leave tracking on our owned input HWND.
                     unsafe {
                         let mut tme = TRACKMOUSEEVENT {
@@ -489,6 +555,7 @@ impl SecondaryDock {
                         let _ = TrackMouseEvent(&mut tme);
                     }
                 }
+                let stage = self.stage.as_ref()?;
                 let x = (l.0 & 0xFFFF) as i16 as f32 + stage.input_rect.left as f32;
                 let y = ((l.0 >> 16) & 0xFFFF) as i16 as f32 + stage.input_rect.top as f32;
                 let along = if self.edge.is_vertical() {
@@ -511,6 +578,10 @@ impl SecondaryDock {
                 self.hovering = false;
                 self.hovered = None;
                 self.amount.target = 0.0;
+                if self.hidden_by_video {
+                    self.slide.target = 1.0;
+                    self.apply_visibility();
+                }
                 let _ = self.render();
                 None
             }

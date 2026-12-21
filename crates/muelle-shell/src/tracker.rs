@@ -811,6 +811,12 @@ fn covers(window: RECT, screen: RECT) -> bool {
         && window.bottom >= screen.bottom
 }
 
+fn is_ignored_window_class(class: &str) -> bool {
+    // Windows 11's `OpenWith.exe -Embedding` creates (and can leave behind) a
+    // minimized 0x0 interim placeholder window that cannot be shown or restored.
+    class == "Open With Dummy Window Class For Interim Dialog"
+}
+
 fn is_app_window(hwnd: HWND, show_other_workspaces: bool) -> bool {
     // SAFETY: Read-only queries; calls on a destroyed `hwnd` have no effect.
     unsafe {
@@ -832,7 +838,10 @@ fn is_app_window(hwnd: HWND, show_other_workspaces: bool) -> bool {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        pid != GetCurrentProcessId()
+        if pid == GetCurrentProcessId() {
+            return false;
+        }
+        !is_ignored_window_class(&class_name(hwnd))
     }
 }
 
@@ -1372,5 +1381,14 @@ mod tests {
     fn normalize_id_should_keep_packaged_app_ids_untouched() {
         let id = "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
         assert_eq!(normalize_id(id), id);
+    }
+
+    #[test]
+    fn ignored_window_class_should_skip_open_with_dummy_dialog() {
+        assert!(is_ignored_window_class(
+            "Open With Dummy Window Class For Interim Dialog"
+        ));
+        assert!(!is_ignored_window_class("ApplicationFrameWindow"));
+        assert!(!is_ignored_window_class("WinUIDesktopWin32WindowClass"));
     }
 }

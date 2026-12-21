@@ -16,16 +16,20 @@ use windows::{
                 ID3DBlob,
             },
             Direct3D11::{
-                D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
-                D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device,
-                ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView,
-                ID3D11Texture2D, ID3D11VertexShader,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+                D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DYNAMIC,
+                D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer,
+                ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
+                ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
             },
             Dxgi::{
-                Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                Common::{
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+                },
+                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2,
                 IDXGISwapChain1,
             },
@@ -48,10 +52,15 @@ pub struct ShaderParams {
     pub monitor_offset: [f32; 2],
     pub display_index: f32,
     pub _pad: f32,
+    /// Single panoramic world-space position of the Moon shared across all displays.
+    pub moon_pos: [f32; 2],
+    /// Current synodic lunar phase in `[0.0, 1.0)` (0 = New Moon, 0.5 = Full Moon).
+    pub moon_phase: f32,
+    pub _pad2: f32,
 }
 
-/// Shared hardware D3D11 device + DXGI factory used by both Shader and Video
-/// live wallpaper engines on the dedicated wallpaper thread.
+/// Hardware D3D11 device + DXGI factory used by the Shader live wallpaper
+/// engine on the dedicated wallpaper thread (single-threaded, no MT lock).
 pub struct D3dDevice {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
@@ -64,48 +73,24 @@ impl D3dDevice {
         let mut device = None;
         let mut context = None;
 
-        // Try with VIDEO_SUPPORT first (required by Media Foundation DXGI device manager).
-        // SAFETY: Standard D3D11 device creation with valid pointers.
-        let created = unsafe {
+        // SAFETY: Standard single-threaded D3D11 device creation with valid pointers.
+        unsafe {
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&feature_levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut context),
             )
-        };
-        if created.is_err() {
-            // Fallback without VIDEO_SUPPORT if the adapter lacks video decode caps.
-            unsafe {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    windows::Win32::Foundation::HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )
-                .context("failed to create D3D11 hardware device for live wallpaper")?;
-            }
+            .context("failed to create D3D11 hardware device for live wallpaper")?;
         }
 
         let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice returned null device"))?;
         let context = context.ok_or_else(|| anyhow!("D3D11CreateDevice returned null context"))?;
-
-        // Enable multithread protection so Media Foundation can safely transfer video frames.
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            unsafe {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-        }
 
         let dxgi_device: IDXGIDevice = device.cast()?;
         let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter()? };
@@ -124,9 +109,10 @@ impl D3dDevice {
         width: u32,
         height: u32,
     ) -> Result<SwapChainSurface> {
+        let (rw, rh) = cap_shader_resolution(width, height);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: width.max(1),
-            Height: height.max(1),
+            Width: rw,
+            Height: rh,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -135,6 +121,7 @@ impl D3dDevice {
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             ..Default::default()
         };
@@ -157,10 +144,24 @@ impl D3dDevice {
         Ok(SwapChainSurface {
             swapchain,
             rtv,
-            width: width.max(1),
-            height: height.max(1),
+            width: rw,
+            height: rh,
         })
     }
+}
+
+/// Caps internal shader render target dimensions to at most 1920x1080 while
+/// preserving the display's exact aspect ratio (including portrait & ultrawide)
+/// so DWM stretches cleanly via `DXGI_SCALING_STRETCH` without distortion.
+fn cap_shader_resolution(width: u32, height: u32) -> (u32, u32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let long = w.max(h) as f32;
+    let short = w.min(h) as f32;
+    let scale = (1920.0 / long).min(1080.0 / short).min(1.0);
+    let rw = ((w as f32 * scale).round() as u32).max(1);
+    let rh = ((h as f32 * scale).round() as u32).max(1);
+    (rw, rh)
 }
 
 /// One monitor's swapchain and render target view.
@@ -189,7 +190,6 @@ impl SwapChainSurface {
 
 /// Compiled HLSL pipelines for all 9 built-in procedural wallpaper presets.
 pub struct ShaderEngine {
-    vs: ID3D11VertexShader,
     ps_aurora: ID3D11PixelShader,
     ps_mesh: ID3D11PixelShader,
     ps_waves: ID3D11PixelShader,
@@ -200,6 +200,8 @@ pub struct ShaderEngine {
     ps_rain: ID3D11PixelShader,
     ps_snowfall: ID3D11PixelShader,
     cbuffer: ID3D11Buffer,
+    _moon_srv: ID3D11ShaderResourceView,
+    _moon_sampler: ID3D11SamplerState,
 }
 
 static VS_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
@@ -214,7 +216,7 @@ static PS_RAIN_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
 static PS_SNOWFALL_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
 
 impl ShaderEngine {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
         let vs_bytes = cached_bytecode(&VS_BYTECODE, HLSL_COMMON_VS, "vs_main", "vs_5_0")?;
         let mut vs = None;
         unsafe {
@@ -245,8 +247,19 @@ impl ShaderEngine {
         }
         let cbuffer = cbuffer.ok_or_else(|| anyhow!("CreateBuffer returned null"))?;
 
+        let (moon_srv, moon_sampler) = create_moon_texture(device)?;
+
+        // Bind invariant pipeline state once on this dedicated single-threaded context.
+        // SAFETY: `vs`, `cbuffer`, `moon_srv`, and `moon_sampler` are valid D3D11 objects created on `device`.
+        unsafe {
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&vs, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(cbuffer.clone())]));
+            context.PSSetShaderResources(0, Some(&[Some(moon_srv.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(moon_sampler.clone())]));
+        }
+
         Ok(Self {
-            vs,
             ps_aurora,
             ps_mesh,
             ps_waves,
@@ -257,6 +270,8 @@ impl ShaderEngine {
             ps_rain,
             ps_snowfall,
             cbuffer,
+            _moon_srv: moon_srv,
+            _moon_sampler: moon_sampler,
         })
     }
 
@@ -306,16 +321,115 @@ impl ShaderEngine {
             };
             context.RSSetViewports(Some(&[vp]));
             context.OMSetRenderTargets(Some(&[Some(surface.rtv.clone())]), None);
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.VSSetShader(&self.vs, None);
             context.PSSetShader(ps, None);
-            context.PSSetConstantBuffers(0, Some(&[Some(self.cbuffer.clone())]));
             context.Draw(3, 0);
         }
 
         surface.present()?;
         Ok(())
     }
+}
+
+const MOON_PNG_BYTES: &[u8] = include_bytes!("../../../../assets/moon.png");
+
+fn decode_moon_rgba() -> Result<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(MOON_PNG_BYTES));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .context("failed to read moon.png header")?;
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| anyhow!("moon.png output buffer size overflow"))?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader
+        .next_frame(&mut buf)
+        .context("failed to decode moon.png frame")?;
+    let src = &buf[..info.buffer_size()];
+    let pixels = (info.width as usize) * (info.height as usize);
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => src.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(pixels * 4);
+            for chunk in src.as_chunks::<3>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(pixels * 4);
+            for &g in src {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(pixels * 4);
+            for chunk in src.as_chunks::<2>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        other => anyhow::bail!("unsupported moon.png color type: {other:?}"),
+    };
+    Ok((info.width, info.height, rgba))
+}
+
+fn create_moon_texture(
+    device: &ID3D11Device,
+) -> Result<(ID3D11ShaderResourceView, ID3D11SamplerState)> {
+    let (width, height, rgba) = decode_moon_rgba()?;
+    let tex_desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init_data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: rgba.as_ptr().cast(),
+        SysMemPitch: width * 4,
+        SysMemSlicePitch: 0,
+    };
+
+    let mut tex = None;
+    let mut srv = None;
+    let mut sampler = None;
+    // SAFETY: `rgba` is a valid RGBA8 buffer of `width * height * 4` bytes for `CreateTexture2D`.
+    unsafe {
+        device
+            .CreateTexture2D(&tex_desc, Some(&init_data), Some(&mut tex))
+            .context("CreateTexture2D failed for moon texture")?;
+        let tex = tex.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?;
+        device
+            .CreateShaderResourceView(&tex, None, Some(&mut srv))
+            .context("CreateShaderResourceView failed for moon texture")?;
+
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        device
+            .CreateSamplerState(&sampler_desc, Some(&mut sampler))
+            .context("CreateSamplerState failed for moon texture")?;
+    }
+
+    let srv = srv.ok_or_else(|| anyhow!("CreateShaderResourceView returned null"))?;
+    let sampler = sampler.ok_or_else(|| anyhow!("CreateSamplerState returned null"))?;
+    Ok((srv, sampler))
 }
 
 fn create_ps(
@@ -579,6 +693,9 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 "#;
 
 const HLSL_STARFIELD: &str = r#"
+Texture2D    t_moon : register(t0);
+SamplerState s_moon : register(s0);
+
 cbuffer Params : register(b0) {
     float2 u_res;
     float  u_time;
@@ -588,6 +705,9 @@ cbuffer Params : register(b0) {
     float2 u_offset;
     float  u_display_idx;
     float  u_pad;
+    float2 u_moon_pos;
+    float  u_moon_phase;
+    float  u_pad2;
 };
 
 float hash21(float2 p) {
@@ -603,6 +723,48 @@ float wrap_angle(float a) {
 
 float wrap_grid(float v) {
     return v - floor(v * (1.0 / 2048.0)) * 2048.0;
+}
+
+float vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float fbm4(float2 p) {
+    float2x2 rot = float2x2(0.80, 0.60, -0.60, 0.80);
+    float v = 0.0;
+    float a = 0.5;
+    [unroll]
+    for (int i = 0; i < 4; i++) {
+        v += a * vnoise(p);
+        p = mul(rot, p) * 2.03 + float2(17.1, 31.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Two thin, wispy night-cloud layers in panoramic world space drifting slowly with parallax.
+float thin_clouds(float2 pw, float t) {
+    // High thin cirrus wisps (slower drift)
+    float2 drift1 = float2(-wrap_grid(t * 0.0085), wrap_grid(t * 0.0012));
+    float2 p1 = pw * float2(1.05, 2.15) + drift1;
+    float warp1 = fbm4(p1 * 0.7 + float2(3.1, 7.4));
+    float n1 = fbm4(p1 + float2(warp1 * 0.65, -warp1 * 0.35));
+    float c1 = smoothstep(0.42, 0.82, n1);
+
+    // Lower soft mist veil (slightly faster drift for gentle depth parallax)
+    float2 drift2 = float2(-wrap_grid(t * 0.0155), wrap_grid(t * 0.0020));
+    float2 p2 = pw * float2(0.70, 1.40) + drift2 + float2(19.3, -8.7);
+    float n2 = fbm4(p2 + float2(warp1 * 0.40, 0.0));
+    float c2 = smoothstep(0.45, 0.84, n2);
+
+    return saturate(c1 * 0.34 + c2 * 0.38);
 }
 
 float star_layer(float2 uv, float scale, float speed, float t) {
@@ -731,21 +893,21 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float t = u_time * 0.18;
 
     // Deep cosmos + faint nebula glow (panoramic across displays)
-    float3 col = float3(0.015, 0.02, 0.045);
+    float3 sky_bg = float3(0.015, 0.02, 0.045);
     float3 neb_col = lerp(float3(0.18, 0.25, 0.58), u_accent, u_has_accent * 0.6);
     float2 np = p + float2(sin(u_display_idx * 2.1) * 0.35, cos(u_display_idx * 1.7) * 0.18);
     float neb = exp(-dot(np - float2(0.25, -0.1), np - float2(0.25, -0.1)) * 2.2)
               + 0.7 * exp(-dot(np + float2(0.35, 0.18), np + float2(0.35, 0.18)) * 2.8);
-    col += neb_col * neb * (0.24 + u_audio * 0.25);
+    sky_bg += neb_col * neb * (0.24 + u_audio * 0.25);
 
     float s1 = star_layer(pw, 18.0, 0.18, t);
     float s2 = star_layer(pw, 32.0, 0.10, t + 13.0);
     float s3 = star_layer(pw, 52.0, 0.05, t + 27.0);
 
-    col += float3(0.88, 0.93, 1.0) * (s1 * 0.95 + s2 * 0.65 + s3 * 0.40);
+    float3 stars_col = float3(0.88, 0.93, 1.0) * (s1 * 0.95 + s2 * 0.65 + s3 * 0.40);
 
     // Larger twinkling hero stars with 4-point diffraction spikes (unique per display)
-    col += hero_star_layer(pw, u_time) * (0.85 + u_audio * 0.25);
+    stars_col += hero_star_layer(pw, u_time) * (0.85 + u_audio * 0.25);
 
     // Independent spontaneous shooting stars / comets on every display
     float ds = u_display_idx * 29.7;
@@ -754,7 +916,69 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float c2 = comet_streak(p, u_time, 10.5, 5.8 + dt_off * 1.3, 37.9 + ds);
     float c3 = comet_streak(p, u_time, 15.0, 11.4 + dt_off * 0.7, 73.1 + ds);
     float3 comet_tint = lerp(float3(0.76, 0.90, 1.0), u_accent * 0.5 + 0.5, u_has_accent * 0.4);
-    col += comet_tint * (c1 + c2 * 0.85 + c3 * 0.75);
+    stars_col += comet_tint * (c1 + c2 * 0.85 + c3 * 0.75);
+
+    // Unique panoramic Moon across all monitors with accurate lunar-calendar phase
+    float2 moon_rel = pw - u_moon_pos;
+    float moon_dist = length(moon_rel);
+    float moon_r = 0.078;
+    float phase_angle = u_moon_phase * 6.28318530718;
+    float fullness = 0.5 - 0.5 * cos(phase_angle);
+    float halo_strength = 0.12 + 0.88 * fullness;
+
+    float disc = smoothstep(moon_r, moon_r - 0.0024, moon_dist);
+    // Solid moon body occludes stars behind it while atmospheric sky glow stays in front
+    float3 col = sky_bg + stars_col * (1.0 - disc * 0.96);
+
+    if (moon_dist < moon_r * 1.04) {
+        float2 muv = moon_rel / moon_r;
+        float r2 = dot(muv, muv);
+        float nz = sqrt(max(0.0, 1.0 - r2));
+        float3 nrm = float3(muv.x, muv.y, nz);
+
+        // Sample real lunar photograph (inset 0.492 to avoid black corner bleed at limb)
+        float2 moon_uv = muv * 0.492 + 0.5;
+        float3 moon_tex = t_moon.SampleLevel(s_moon, moon_uv, 0).rgb;
+        float3 moon_albedo = moon_tex * float3(1.02, 0.99, 0.93);
+
+        // Northern-hemisphere sun direction: 0 = New, 0.25 = First Qtr (right lit),
+        // 0.5 = Full, 0.75 = Last Qtr (left lit), slight tilt matching mid-low latitudes.
+        float3 sun_dir = normalize(float3(sin(phase_angle), -0.14, -cos(phase_angle)));
+        float ndl = dot(nrm, sun_dir);
+
+        // Realistic soft lunar terminator + subtle limb darkening (no overblown white clipping)
+        float lit = smoothstep(-0.04, 0.14, ndl) * lerp(0.70, 1.0, pow(saturate(ndl), 0.35));
+        float limb = lerp(0.84, 1.0, pow(nz, 0.28));
+        float3 moon_lit = moon_albedo * lit * limb * 0.94;
+
+        // Earth's atmosphere sits in front of the Moon, so the unlit face never dips
+        // darker than sky_bg (zero dark terminator fringe), with a whisper of earthshine.
+        float3 earthshine = moon_albedo * float3(0.45, 0.55, 0.78) * 0.045 * (1.0 - lit);
+        float3 moon_final = max(sky_bg + earthshine, moon_lit + sky_bg * 0.18);
+        col = lerp(col, moon_final, disc);
+    }
+
+    // Soft atmospheric lunar halo radiating strictly OUTSIDE the moon rim
+    float halo_dist = max(0.0, moon_dist - moon_r);
+    float halo = (exp(-halo_dist * 10.5) * 0.20 + exp(-halo_dist * 3.0) * 0.07) * (1.0 - disc);
+    float3 halo_col = lerp(float3(0.70, 0.80, 0.96), float3(0.88, 0.91, 0.98), fullness * 0.4);
+    col += halo_col * halo * halo_strength;
+
+    // Thin, slowly drifting panoramic night clouds visible across all monitors
+    float clouds = thin_clouds(pw, u_time);
+    col *= (1.0 - clouds * 0.24);
+
+    float3 cloud_base = lerp(
+        float3(0.18, 0.23, 0.36),
+        u_accent * 0.25 + float3(0.14, 0.18, 0.30),
+        u_has_accent * 0.35
+    );
+    float moon_scatter = (exp(-halo_dist * 2.2) * 0.48 + exp(-halo_dist * 6.5) * 0.62)
+                       * halo_strength * (1.0 - disc * 0.65);
+    float silver_edge = clouds * (1.0 - clouds) * 3.5;
+    float3 cloud_lit = cloud_base * clouds * (0.52 + u_audio * 0.12)
+                     + float3(0.76, 0.86, 1.0) * moon_scatter * (clouds * 0.42 + silver_edge * 0.18);
+    col += cloud_lit;
 
     col += (hash21(pos.xy) - 0.5) / 255.0;
     return float4(saturate(col), 1.0);
@@ -1250,5 +1474,23 @@ mod tests {
             compile_hlsl(src, "ps_main", "ps_5_0")
                 .unwrap_or_else(|err| panic!("HLSL preset `{name}` failed: {err}"));
         }
+    }
+
+    #[test]
+    fn moon_png_decodes_cleanly() {
+        let (w, h, rgba) = decode_moon_rgba()
+            .unwrap_or_else(|err| panic!("embedded moon.png should decode: {err}"));
+        assert_eq!((w, h), (512, 512));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn cap_shader_resolution_preserves_aspect_ratio() {
+        assert_eq!(cap_shader_resolution(1920, 1080), (1920, 1080));
+        assert_eq!(cap_shader_resolution(1280, 720), (1280, 720));
+        assert_eq!(cap_shader_resolution(3840, 2160), (1920, 1080));
+        assert_eq!(cap_shader_resolution(2560, 1440), (1920, 1080));
+        assert_eq!(cap_shader_resolution(1440, 2560), (1080, 1920));
+        assert_eq!(cap_shader_resolution(3440, 1440), (1920, 804));
     }
 }
