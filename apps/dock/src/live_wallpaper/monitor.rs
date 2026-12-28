@@ -27,20 +27,43 @@ use super::host::DisplayInfo;
 
 const DESKTOP_READOBJECTS: u32 = 0x0001;
 
-/// Evaluates whether each monitor in `displays` should be paused right now.
-/// Returns a `Vec<bool>` aligned 1:1 with `displays` (`true` = paused).
-pub fn evaluate_pause_states(displays: &[DisplayInfo], config: &LiveWallpaperConfig) -> Vec<bool> {
+/// Per-monitor pause classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseState {
+    /// Monitor is visible and should render at full target FPS.
+    Active,
+    /// Monitor is covered by a maximized desktop window. Video pauses, while
+    /// lightweight procedural shaders can still drift at a low background cadence
+    /// so minimizing the foreground window never reveals a stale, jumping scene.
+    Occluded,
+    /// Monitor is hard-paused (locked desktop, battery / Battery Saver, or
+    /// fullscreen game / borderless video). Zero background GPU work.
+    HardPaused,
+}
+
+impl PauseState {
+    #[must_use]
+    pub const fn is_paused(self) -> bool {
+        !matches!(self, Self::Active)
+    }
+}
+
+/// Evaluates the pause state for each monitor in `displays`, aligned 1:1.
+pub fn evaluate_pause_states(
+    displays: &[DisplayInfo],
+    config: &LiveWallpaperConfig,
+) -> Vec<PauseState> {
     if displays.is_empty() {
         return Vec::new();
     }
 
-    // Global pauses: locked desktop or running on battery / Battery Saver.
+    // Global hard pauses: locked desktop or running on battery / Battery Saver.
     if is_desktop_locked() || (config.pause_on_battery && is_on_battery_or_saver()) {
-        return vec![true; displays.len()];
+        return vec![PauseState::HardPaused; displays.len()];
     }
 
     if !config.pause_on_fullscreen && !config.pause_on_maximized {
-        return vec![false; displays.len()];
+        return vec![PauseState::Active; displays.len()];
     }
 
     let mut ctx = PauseScanContext {
@@ -48,7 +71,7 @@ pub fn evaluate_pause_states(displays: &[DisplayInfo], config: &LiveWallpaperCon
         displays,
         pause_on_fullscreen: config.pause_on_fullscreen,
         pause_on_maximized: config.pause_on_maximized,
-        paused: vec![false; displays.len()],
+        states: vec![PauseState::Active; displays.len()],
     };
 
     // SAFETY: `ctx` lives for the entire synchronous `EnumWindows` call.
@@ -59,7 +82,7 @@ pub fn evaluate_pause_states(displays: &[DisplayInfo], config: &LiveWallpaperCon
         );
     }
 
-    ctx.paused
+    ctx.states
 }
 
 fn is_desktop_locked() -> bool {
@@ -97,15 +120,15 @@ struct PauseScanContext<'a> {
     displays: &'a [DisplayInfo],
     pause_on_fullscreen: bool,
     pause_on_maximized: bool,
-    paused: Vec<bool>,
+    states: Vec<PauseState>,
 }
 
 unsafe extern "system" fn scan_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: `lparam` points to the live `PauseScanContext` on the caller's stack.
     let ctx = unsafe { &mut *(lparam.0 as *mut PauseScanContext<'_>) };
 
-    // Early out if every display is already paused.
-    if ctx.paused.iter().all(|&p| p) {
+    // Early out if every display is already hard-paused.
+    if ctx.states.iter().all(|&s| s == PauseState::HardPaused) {
         return BOOL(0);
     }
 
@@ -140,11 +163,14 @@ unsafe extern "system" fn scan_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
         let zoomed = IsZoomed(hwnd).as_bool();
         let could_pause = ctx.displays.iter().enumerate().any(|(idx, display)| {
-            !ctx.paused[idx]
-                && ((ctx.pause_on_fullscreen && covers_display(rough_rect, display.rect))
-                    || (ctx.pause_on_maximized
-                        && zoomed
-                        && overlaps_mostly(rough_rect, display.rect)))
+            let st = ctx.states[idx];
+            (st != PauseState::HardPaused
+                && ctx.pause_on_fullscreen
+                && covers_display(rough_rect, display.rect))
+                || (st == PauseState::Active
+                    && ctx.pause_on_maximized
+                    && zoomed
+                    && overlaps_mostly(rough_rect, display.rect))
         });
         if !could_pause {
             return BOOL(1);
@@ -175,15 +201,19 @@ unsafe extern "system" fn scan_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         }
 
         for (idx, display) in ctx.displays.iter().enumerate() {
-            if ctx.paused[idx] {
+            if ctx.states[idx] == PauseState::HardPaused {
                 continue;
             }
             if ctx.pause_on_fullscreen && covers_display(rect, display.rect) {
-                ctx.paused[idx] = true;
+                ctx.states[idx] = PauseState::HardPaused;
                 continue;
             }
-            if ctx.pause_on_maximized && zoomed && overlaps_mostly(rect, display.rect) {
-                ctx.paused[idx] = true;
+            if ctx.states[idx] == PauseState::Active
+                && ctx.pause_on_maximized
+                && zoomed
+                && overlaps_mostly(rect, display.rect)
+            {
+                ctx.states[idx] = PauseState::Occluded;
             }
         }
     }

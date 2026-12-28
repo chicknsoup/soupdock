@@ -918,7 +918,9 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float3 comet_tint = lerp(float3(0.76, 0.90, 1.0), u_accent * 0.5 + 0.5, u_has_accent * 0.4);
     stars_col += comet_tint * (c1 + c2 * 0.85 + c3 * 0.75);
 
-    // Unique panoramic Moon across all monitors with accurate lunar-calendar phase
+    // Unique panoramic Moon across all monitors with accurate lunar-calendar phase.
+    // Only the sunlit crescent/gibbous face is drawn; the unlit side blends
+    // transparently into the night sky without any dark silhouette cutout.
     float2 moon_rel = pw - u_moon_pos;
     float moon_dist = length(moon_rel);
     float moon_r = 0.078;
@@ -927,8 +929,8 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float halo_strength = 0.12 + 0.88 * fullness;
 
     float disc = smoothstep(moon_r, moon_r - 0.0024, moon_dist);
-    // Solid moon body occludes stars behind it while atmospheric sky glow stays in front
-    float3 col = sky_bg + stars_col * (1.0 - disc * 0.96);
+    float visible_moon = 0.0;
+    float3 moon_lit = float3(0.0, 0.0, 0.0);
 
     if (moon_dist < moon_r * 1.04) {
         float2 muv = moon_rel / moon_r;
@@ -946,21 +948,22 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         float3 sun_dir = normalize(float3(sin(phase_angle), -0.14, -cos(phase_angle)));
         float ndl = dot(nrm, sun_dir);
 
-        // Realistic soft lunar terminator + subtle limb darkening (no overblown white clipping)
-        float lit = smoothstep(-0.04, 0.14, ndl) * lerp(0.70, 1.0, pow(saturate(ndl), 0.35));
+        // Soft lunar terminator mask: 0 on the unlit side (not drawn), 1 on the sunlit face.
+        float lit_mask = smoothstep(-0.04, 0.14, ndl);
+        float lit_shade = lerp(0.70, 1.0, pow(saturate(ndl), 0.35));
         float limb = lerp(0.84, 1.0, pow(nz, 0.28));
-        float3 moon_lit = moon_albedo * lit * limb * 0.94;
-
-        // Earth's atmosphere sits in front of the Moon, so the unlit face never dips
-        // darker than sky_bg (zero dark terminator fringe), with a whisper of earthshine.
-        float3 earthshine = moon_albedo * float3(0.45, 0.55, 0.78) * 0.045 * (1.0 - lit);
-        float3 moon_final = max(sky_bg + earthshine, moon_lit + sky_bg * 0.18);
-        col = lerp(col, moon_final, disc);
+        moon_lit = moon_albedo * lit_shade * limb * 0.94;
+        visible_moon = disc * lit_mask;
     }
 
-    // Soft atmospheric lunar halo radiating strictly OUTSIDE the moon rim
-    float halo_dist = max(0.0, moon_dist - moon_r);
-    float halo = (exp(-halo_dist * 10.5) * 0.20 + exp(-halo_dist * 3.0) * 0.07) * (1.0 - disc);
+    // Only the sunlit moon face occludes stars behind it; unlit side stays transparent sky.
+    float3 col = sky_bg + stars_col * (1.0 - visible_moon * 0.96);
+    if (visible_moon > 0.0) {
+        col = lerp(col, max(col, moon_lit), visible_moon);
+    }
+
+    // Soft atmospheric lunar halo radiating smoothly without cutting a dark circle on the unlit side
+    float halo = (exp(-moon_dist * 9.0) * 0.26 + exp(-moon_dist * 2.8) * 0.08) * (1.0 - visible_moon);
     float3 halo_col = lerp(float3(0.70, 0.80, 0.96), float3(0.88, 0.91, 0.98), fullness * 0.4);
     col += halo_col * halo * halo_strength;
 
@@ -973,8 +976,8 @@ float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         u_accent * 0.25 + float3(0.14, 0.18, 0.30),
         u_has_accent * 0.35
     );
-    float moon_scatter = (exp(-halo_dist * 2.2) * 0.48 + exp(-halo_dist * 6.5) * 0.62)
-                       * halo_strength * (1.0 - disc * 0.65);
+    float moon_scatter = (exp(-moon_dist * 2.2) * 0.52 + exp(-moon_dist * 6.0) * 0.65)
+                       * halo_strength * (1.0 - visible_moon * 0.65);
     float silver_edge = clouds * (1.0 - clouds) * 3.5;
     float3 cloud_lit = cloud_base * clouds * (0.52 + u_audio * 0.12)
                      + float3(0.76, 0.86, 1.0) * moon_scatter * (clouds * 0.42 + silver_edge * 0.18);

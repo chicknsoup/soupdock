@@ -23,12 +23,17 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-                    D2D1_PIXEL_FORMAT,
+                    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+                    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
                 },
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE,
-                D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_NONE,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+                D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+                D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINE_JOIN_ROUND,
+                D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory,
+                ID2D1StrokeStyle,
             },
             DirectWrite::{
                 DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -769,17 +774,16 @@ impl ClipboardPopup {
                         None,
                     );
 
-                    let glyph_fmt = dwrite.CreateTextFormat(
-                        w!("Segoe Fluent Icons"),
+                    let d2d_factory = dc.GetFactory()?;
+                    let lucide_stroke = d2d_factory.CreateStrokeStyle(
+                        &D2D1_STROKE_STYLE_PROPERTIES {
+                            startCap: D2D1_CAP_STYLE_ROUND,
+                            endCap: D2D1_CAP_STYLE_ROUND,
+                            lineJoin: D2D1_LINE_JOIN_ROUND,
+                            ..Default::default()
+                        },
                         None,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        13.0 * s,
-                        w!(""),
                     )?;
-                    glyph_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                    glyph_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
 
                     // 1. Search bar
                     let search_rect = D2D_RECT_F {
@@ -807,23 +811,23 @@ impl ClipboardPopup {
                         None,
                     );
 
-                    let search_icon: [u16; 1] = [0xE721];
-                    dc.DrawText(
-                        &search_icon,
-                        &glyph_fmt,
-                        &D2D_RECT_F {
-                            left: (PAD + 6.0) * s,
-                            top: SEARCH_TOP * s,
-                            right: (PAD + 32.0) * s,
-                            bottom: (SEARCH_TOP + SEARCH_H) * s,
-                        },
-                        &muted_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    draw_lucide_icon(
+                        dc,
+                        &d2d_factory,
+                        &lucide_stroke,
+                        &muted_brush.cast()?,
+                        LucideIcon::Search,
+                        centered_icon_rect(
+                            (PAD + 6.0) * s,
+                            SEARCH_TOP * s,
+                            26.0 * s,
+                            SEARCH_H * s,
+                            14.0 * s,
+                        ),
+                    )?;
 
                     let search_fmt = dwrite.CreateTextFormat(
-                        w!("Segoe UI Variable Text"),
+                        crate::gfx::text_font(),
                         None,
                         DWRITE_FONT_WEIGHT_NORMAL,
                         DWRITE_FONT_STYLE_NORMAL,
@@ -892,7 +896,7 @@ impl ClipboardPopup {
 
                     // 2. Filter bar (All | Pinned | Clear)
                     let tab_fmt = dwrite.CreateTextFormat(
-                        w!("Segoe UI Variable Text"),
+                        crate::gfx::text_font(),
                         None,
                         DWRITE_FONT_WEIGHT_SEMI_BOLD,
                         DWRITE_FONT_STYLE_NORMAL,
@@ -981,7 +985,7 @@ impl ClipboardPopup {
 
                     if visible.is_empty() {
                         let empty_fmt = dwrite.CreateTextFormat(
-                            w!("Segoe UI Variable Text"),
+                            crate::gfx::text_font(),
                             None,
                             DWRITE_FONT_WEIGHT_NORMAL,
                             DWRITE_FONT_STYLE_NORMAL,
@@ -1011,7 +1015,7 @@ impl ClipboardPopup {
                         );
                     } else {
                         let body_fmt = dwrite.CreateTextFormat(
-                            w!("Segoe UI Variable Text"),
+                            crate::gfx::text_font(),
                             None,
                             DWRITE_FONT_WEIGHT_MEDIUM,
                             DWRITE_FONT_STYLE_NORMAL,
@@ -1031,7 +1035,7 @@ impl ClipboardPopup {
                         body_fmt.SetTrimming(&trimming, Some(&ellipsis))?;
 
                         let meta_fmt = dwrite.CreateTextFormat(
-                            w!("Segoe UI Variable Text"),
+                            crate::gfx::text_font(),
                             None,
                             DWRITE_FONT_WEIGHT_NORMAL,
                             DWRITE_FONT_STYLE_NORMAL,
@@ -1168,20 +1172,20 @@ impl ClipboardPopup {
                                     );
                                 }
                                 ClipContent::Files(files) => {
-                                    let file_glyph: [u16; 1] = [0xE8B7];
-                                    dc.DrawText(
-                                        &file_glyph,
-                                        &glyph_fmt,
-                                        &D2D_RECT_F {
-                                            left: (PAD + 10.0) * s,
-                                            top: (y + 10.0) * s,
-                                            right: (PAD + 38.0) * s,
-                                            bottom: (y + 38.0) * s,
-                                        },
-                                        &accent_brush,
-                                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                                    );
+                                    draw_lucide_icon(
+                                        dc,
+                                        &d2d_factory,
+                                        &lucide_stroke,
+                                        &accent_brush.cast()?,
+                                        LucideIcon::Folder,
+                                        centered_icon_rect(
+                                            (PAD + 10.0) * s,
+                                            (y + 10.0) * s,
+                                            28.0 * s,
+                                            28.0 * s,
+                                            16.0 * s,
+                                        ),
+                                    )?;
 
                                     let first = files.first().map_or("", String::as_str);
                                     let name = Path::new(first)
@@ -1255,19 +1259,26 @@ impl ClipboardPopup {
                                         &hover_brush,
                                     );
                                 }
-                                let pin_glyph: [u16; 1] = [0xE718];
-                                dc.DrawText(
-                                    &pin_glyph,
-                                    &glyph_fmt,
-                                    &pin_rect,
-                                    if entry.pinned {
-                                        &accent_brush
+                                draw_lucide_icon(
+                                    dc,
+                                    &d2d_factory,
+                                    &lucide_stroke,
+                                    &if entry.pinned {
+                                        accent_brush.cast()?
                                     } else {
-                                        &muted_brush
+                                        muted_brush.cast()?
                                     },
-                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                                );
+                                    LucideIcon::Pin {
+                                        filled: entry.pinned,
+                                    },
+                                    centered_icon_rect(
+                                        pin_left * s,
+                                        btn_top * s,
+                                        ACTION_BTN_SIZE * s,
+                                        ACTION_BTN_SIZE * s,
+                                        13.5 * s,
+                                    ),
+                                )?;
                             }
 
                             if row_hovered {
@@ -1287,15 +1298,20 @@ impl ClipboardPopup {
                                         &hover_brush,
                                     );
                                 }
-                                let del_glyph: [u16; 1] = [0xE74D];
-                                dc.DrawText(
-                                    &del_glyph,
-                                    &glyph_fmt,
-                                    &del_rect,
-                                    &muted_brush,
-                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                                );
+                                draw_lucide_icon(
+                                    dc,
+                                    &d2d_factory,
+                                    &lucide_stroke,
+                                    &muted_brush.cast()?,
+                                    LucideIcon::Trash2,
+                                    centered_icon_rect(
+                                        del_left * s,
+                                        btn_top * s,
+                                        ACTION_BTN_SIZE * s,
+                                        ACTION_BTN_SIZE * s,
+                                        13.5 * s,
+                                    ),
+                                )?;
                             }
                         }
                     }
@@ -1303,7 +1319,7 @@ impl ClipboardPopup {
 
                     // 4. Footer
                     let footer_fmt = dwrite.CreateTextFormat(
-                        w!("Segoe UI Variable Text"),
+                        crate::gfx::text_font(),
                         None,
                         DWRITE_FONT_WEIGHT_NORMAL,
                         DWRITE_FONT_STYLE_NORMAL,
@@ -1328,7 +1344,7 @@ impl ClipboardPopup {
                     );
 
                     let count_fmt = dwrite.CreateTextFormat(
-                        w!("Segoe UI Variable Text"),
+                        crate::gfx::text_font(),
                         None,
                         DWRITE_FONT_WEIGHT_NORMAL,
                         DWRITE_FONT_STYLE_NORMAL,
@@ -1370,6 +1386,195 @@ impl Drop for ClipboardPopup {
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LucideIcon {
+    Search,
+    Folder,
+    Pin { filled: bool },
+    Trash2,
+}
+
+fn centered_icon_rect(left: f32, top: f32, box_w: f32, box_h: f32, icon_side: f32) -> D2D_RECT_F {
+    let x = left + (box_w - icon_side) * 0.5;
+    let y = top + (box_h - icon_side) * 0.5;
+    D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + icon_side,
+        bottom: y + icon_side,
+    }
+}
+
+/// Renders an OS-independent Lucide vector icon (24×24 viewBox, `stroke-width: 2`,
+/// round caps & joins) directly via Direct2D geometry.
+fn draw_lucide_icon(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory,
+    stroke: &ID2D1StrokeStyle,
+    brush: &ID2D1Brush,
+    icon: LucideIcon,
+    rect: D2D_RECT_F,
+) -> Result<()> {
+    let side = (rect.right - rect.left).min(rect.bottom - rect.top);
+    let u = side / 24.0;
+    let stroke_w = (2.0 * u).max(1.0);
+    let pt = |x: f32, y: f32| Vector2 {
+        X: rect.left + x * u,
+        Y: rect.top + y * u,
+    };
+    let arc = |x: f32, y: f32, r: f32, cw: bool| D2D1_ARC_SEGMENT {
+        point: pt(x, y),
+        size: D2D_SIZE_F {
+            width: r * u,
+            height: r * u,
+        },
+        rotationAngle: 0.0,
+        sweepDirection: if cw {
+            D2D1_SWEEP_DIRECTION_CLOCKWISE
+        } else {
+            D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+        },
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    };
+
+    // SAFETY: All Direct2D geometries and sinks are created and closed within this call.
+    unsafe {
+        match icon {
+            LucideIcon::Search => {
+                // lucide:search — <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(11.0, 11.0),
+                        radiusX: 8.0 * u,
+                        radiusY: 8.0 * u,
+                    },
+                    brush,
+                    stroke_w,
+                    Some(stroke),
+                );
+                dc.DrawLine(
+                    pt(16.65, 16.65),
+                    pt(21.0, 21.0),
+                    brush,
+                    stroke_w,
+                    Some(stroke),
+                );
+            }
+            LucideIcon::Folder => {
+                // lucide:folder — M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z
+                let geom = factory.CreatePathGeometry()?;
+                let sink = geom.Open()?;
+                sink.BeginFigure(pt(4.0, 20.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(pt(20.0, 20.0));
+                sink.AddArc(&arc(22.0, 18.0, 2.0, false));
+                sink.AddLine(pt(22.0, 8.0));
+                sink.AddArc(&arc(20.0, 6.0, 2.0, false));
+                sink.AddLine(pt(12.1, 6.0));
+                sink.AddLine(pt(10.41, 5.1));
+                sink.AddLine(pt(9.6, 3.9));
+                sink.AddLine(pt(7.93, 3.0));
+                sink.AddLine(pt(4.0, 3.0));
+                sink.AddArc(&arc(2.0, 5.0, 2.0, false));
+                sink.AddLine(pt(2.0, 18.0));
+                sink.AddArc(&arc(4.0, 20.0, 2.0, false));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+                dc.DrawGeometry(&geom, brush, stroke_w, Some(stroke));
+            }
+            LucideIcon::Pin { filled } => {
+                // lucide:pin — <path d="M12 17v5" /> + pin body
+                dc.DrawLine(
+                    pt(12.0, 17.0),
+                    pt(12.0, 22.0),
+                    brush,
+                    stroke_w,
+                    Some(stroke),
+                );
+                let geom = factory.CreatePathGeometry()?;
+                let sink = geom.Open()?;
+                sink.BeginFigure(
+                    pt(9.0, 10.76),
+                    if filled {
+                        D2D1_FIGURE_BEGIN_FILLED
+                    } else {
+                        D2D1_FIGURE_BEGIN_HOLLOW
+                    },
+                );
+                sink.AddArc(&arc(7.89, 12.55, 2.0, true));
+                sink.AddLine(pt(6.11, 13.45));
+                sink.AddArc(&arc(5.0, 15.24, 2.0, false));
+                sink.AddLine(pt(5.0, 16.0));
+                sink.AddArc(&arc(6.0, 17.0, 1.0, false));
+                sink.AddLine(pt(18.0, 17.0));
+                sink.AddArc(&arc(19.0, 16.0, 1.0, false));
+                sink.AddLine(pt(19.0, 15.24));
+                sink.AddArc(&arc(17.89, 13.45, 2.0, false));
+                sink.AddLine(pt(16.11, 12.55));
+                sink.AddArc(&arc(15.0, 10.76, 2.0, true));
+                sink.AddLine(pt(15.0, 7.0));
+                sink.AddArc(&arc(16.0, 6.0, 1.0, true));
+                sink.AddArc(&arc(16.0, 2.0, 2.0, false));
+                sink.AddLine(pt(8.0, 2.0));
+                sink.AddArc(&arc(8.0, 6.0, 2.0, false));
+                sink.AddArc(&arc(9.0, 7.0, 1.0, true));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+                if filled {
+                    dc.FillGeometry(&geom, brush, None);
+                }
+                dc.DrawGeometry(&geom, brush, stroke_w, Some(stroke));
+            }
+            LucideIcon::Trash2 => {
+                // lucide:trash-2 — lid, handle, body, and two vertical ribs
+                dc.DrawLine(pt(3.0, 6.0), pt(21.0, 6.0), brush, stroke_w, Some(stroke));
+
+                // Handle: M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2
+                let handle = factory.CreatePathGeometry()?;
+                let hsink = handle.Open()?;
+                hsink.BeginFigure(pt(8.0, 6.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                hsink.AddLine(pt(8.0, 4.0));
+                hsink.AddArc(&arc(10.0, 2.0, 2.0, true));
+                hsink.AddLine(pt(14.0, 2.0));
+                hsink.AddArc(&arc(16.0, 4.0, 2.0, true));
+                hsink.AddLine(pt(16.0, 6.0));
+                hsink.EndFigure(D2D1_FIGURE_END_OPEN);
+                hsink.Close()?;
+                dc.DrawGeometry(&handle, brush, stroke_w, Some(stroke));
+
+                // Body: M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6
+                let body = factory.CreatePathGeometry()?;
+                let bsink = body.Open()?;
+                bsink.BeginFigure(pt(19.0, 6.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                bsink.AddLine(pt(19.0, 20.0));
+                bsink.AddArc(&arc(17.0, 22.0, 2.0, true));
+                bsink.AddLine(pt(7.0, 22.0));
+                bsink.AddArc(&arc(5.0, 20.0, 2.0, true));
+                bsink.AddLine(pt(5.0, 6.0));
+                bsink.EndFigure(D2D1_FIGURE_END_OPEN);
+                bsink.Close()?;
+                dc.DrawGeometry(&body, brush, stroke_w, Some(stroke));
+
+                // Vertical ribs: x=10 and x=14, y=11..17
+                dc.DrawLine(
+                    pt(10.0, 11.0),
+                    pt(10.0, 17.0),
+                    brush,
+                    stroke_w,
+                    Some(stroke),
+                );
+                dc.DrawLine(
+                    pt(14.0, 11.0),
+                    pt(14.0, 17.0),
+                    brush,
+                    stroke_w,
+                    Some(stroke),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn anchor_origin(anchor: ClipboardAnchor) -> (i32, i32) {

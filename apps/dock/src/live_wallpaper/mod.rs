@@ -36,7 +36,7 @@ use windows::Win32::{
 
 use self::{
     host::{DesktopHost, DisplayInfo, HostWindow, enumerate_displays, resolve_desktop_host},
-    monitor::evaluate_pause_states,
+    monitor::{PauseState, evaluate_pause_states},
     shader::{D3dDevice, ShaderEngine, ShaderParams, SwapChainSurface},
     video::VideoEngine,
 };
@@ -190,8 +190,8 @@ enum EngineRuntime {
     Shader {
         d3d: D3dDevice,
         shader: ShaderEngine,
-        /// `(surface, paused, rendered_once)` per monitor.
-        surfaces: Vec<(SwapChainSurface, bool, bool)>,
+        /// `(surface, pause_state, rendered_once)` per monitor.
+        surfaces: Vec<(SwapChainSurface, PauseState, bool)>,
     },
     Video {
         video: VideoEngine,
@@ -224,7 +224,7 @@ impl ActiveRuntime {
                 let mut surfaces = Vec::with_capacity(displays.len());
                 for (win, &disp) in windows.iter().zip(displays.iter()) {
                     let surface = d3d.create_swapchain(win.hwnd, disp.width(), disp.height())?;
-                    surfaces.push((surface, false, false));
+                    surfaces.push((surface, PauseState::Active, false));
                 }
                 EngineRuntime::Shader {
                     d3d,
@@ -292,6 +292,7 @@ fn worker_main(
     let mut smoothed_audio: f32 = 0.0;
     let mut last_tick = Instant::now();
     let mut last_pause_scan = Instant::now() - Duration::from_secs(10);
+    let mut last_bg_refresh = Instant::now() - Duration::from_secs(10);
     let mut last_z_check = Instant::now();
 
     loop {
@@ -431,22 +432,25 @@ fn worker_main(
         };
 
         let now = Instant::now();
-        let dt = (now - last_tick).as_secs_f32().clamp(0.0, 0.1);
+        let raw_dt = (now - last_tick).as_secs_f64().clamp(0.0, 5.0);
+        let dt = (raw_dt as f32).clamp(0.0, 0.1);
         last_tick = now;
 
-        // Re-evaluate per-monitor pause state once per second to keep DWM IPC minimal.
-        let pause_interval = Duration::from_millis(1000);
+        // Re-evaluate per-monitor pause state 4x/sec so minimizing a foreground
+        // window resumes full-FPS animation promptly while keeping DWM IPC light.
+        let pause_interval = Duration::from_millis(250);
         if now.duration_since(last_pause_scan) >= pause_interval {
             last_pause_scan = now;
             let states = evaluate_pause_states(&rt.displays, &config);
             match &mut rt.engine {
                 EngineRuntime::Shader { surfaces, .. } => {
-                    for (idx, (_, paused, _)) in surfaces.iter_mut().enumerate() {
-                        *paused = states.get(idx).copied().unwrap_or(false);
+                    for (idx, (_, state, _)) in surfaces.iter_mut().enumerate() {
+                        *state = states.get(idx).copied().unwrap_or(PauseState::Active);
                     }
                 }
                 EngineRuntime::Video { video, .. } => {
-                    video.apply_pause_states(&states);
+                    let paused: Vec<bool> = states.iter().map(|s| s.is_paused()).collect();
+                    video.apply_pause_states(&paused);
                 }
             }
         }
@@ -457,7 +461,9 @@ fn worker_main(
         // raising WorkerW is corrected within a single frame instead of flashing.
         let z_interval = match &rt.engine {
             EngineRuntime::Shader { surfaces, .. }
-                if surfaces.iter().any(|(_, paused, _)| !*paused) =>
+                if surfaces
+                    .iter()
+                    .any(|(_, state, _)| *state == PauseState::Active) =>
             {
                 Duration::ZERO
             }
@@ -484,18 +490,30 @@ fn worker_main(
                 shader,
                 surfaces,
             } => {
-                let any_active = surfaces.iter().any(|(_, paused, _)| !*paused);
+                const BG_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+                let any_active = surfaces
+                    .iter()
+                    .any(|(_, state, _)| *state == PauseState::Active);
+                let any_occluded = surfaces
+                    .iter()
+                    .any(|(_, state, _)| *state == PauseState::Occluded);
                 let any_unrendered = surfaces.iter().any(|(_, _, rendered)| !*rendered);
-                if any_active || any_unrendered {
-                    let speed = f64::from(config.shader_speed) / 100.0;
-                    if any_active {
-                        // Accumulate in f64 and wrap every 2 hours so `u_time` keeps
-                        // sub-millisecond f32 precision across multi-day uptimes.
-                        shader_time = (shader_time + f64::from(dt) * speed) % 7200.0;
-                        moon_progress =
-                            (moon_progress + f64::from(dt) * speed / MOON_CROSSING_SECS) % 1.0;
-                    }
+                let bg_refresh_due =
+                    any_occluded && now.duration_since(last_bg_refresh) >= BG_REFRESH_INTERVAL;
 
+                // Keep the Moon (and gentle scene time) drifting while occluded by
+                // maximized desktop windows so minimizing them never causes a visible
+                // position jump.
+                if any_active || any_occluded {
+                    let speed = f64::from(config.shader_speed) / 100.0;
+                    let step = if any_active { f64::from(dt) } else { raw_dt };
+                    // Accumulate in f64 and wrap every 2 hours so `u_time` keeps
+                    // sub-millisecond f32 precision across multi-day uptimes.
+                    shader_time = (shader_time + step * speed) % 7200.0;
+                    moon_progress = (moon_progress + raw_dt * speed / MOON_CROSSING_SECS) % 1.0;
+                }
+
+                if any_active || bg_refresh_due || any_unrendered {
                     let target_audio = if config.audio_reactive {
                         telemetry.audio_peak().powf(0.75)
                     } else {
@@ -527,8 +545,13 @@ fn worker_main(
                     let moon_phase = current_lunar_phase();
 
                     let mut render_failed = false;
-                    for (idx, (surface, paused, rendered)) in surfaces.iter_mut().enumerate() {
-                        if *paused && *rendered {
+                    for (idx, (surface, pause_state, rendered)) in surfaces.iter_mut().enumerate() {
+                        let should_render = match *pause_state {
+                            PauseState::Active => true,
+                            PauseState::Occluded => bg_refresh_due || !*rendered,
+                            PauseState::HardPaused => !*rendered,
+                        };
+                        if !should_render {
                             continue;
                         }
                         let (monitor_offset, display_index) =
@@ -569,6 +592,9 @@ fn worker_main(
                                 break;
                             }
                         }
+                    }
+                    if bg_refresh_due && !render_failed {
+                        last_bg_refresh = now;
                     }
                     if render_failed {
                         needs_rebuild = true;
