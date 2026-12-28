@@ -7,6 +7,7 @@ mod shader;
 mod video;
 
 use std::{
+    cell::Cell,
     mem::size_of,
     path::Path,
     sync::{
@@ -20,7 +21,7 @@ use std::{
 
 use muelle_config::{LiveWallpaperConfig, LiveWallpaperDisplays, LiveWallpaperMode};
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE},
+    Foundation::{CloseHandle, HANDLE, HWND},
     System::{
         Threading::{CreateEventW, INFINITE, SetEvent},
         WinRT::{
@@ -28,9 +29,13 @@ use windows::Win32::{
             DispatcherQueueOptions,
         },
     },
-    UI::WindowsAndMessaging::{
-        DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-        TranslateMessage,
+    UI::{
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+        WindowsAndMessaging::{
+            DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, MSG,
+            MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
+            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        },
     },
 };
 
@@ -282,6 +287,8 @@ fn worker_main(
         .ok()
     };
 
+    let _minimize_hook = WinEventGuard::install();
+
     let mut runtime: Option<ActiveRuntime> = None;
     let mut needs_rebuild = config.is_active();
     let mut shader_time: f64 = 0.0;
@@ -292,7 +299,6 @@ fn worker_main(
     let mut smoothed_audio: f32 = 0.0;
     let mut last_tick = Instant::now();
     let mut last_pause_scan = Instant::now() - Duration::from_secs(10);
-    let mut last_bg_refresh = Instant::now() - Duration::from_secs(10);
     let mut last_z_check = Instant::now();
 
     loop {
@@ -436,12 +442,15 @@ fn worker_main(
         let dt = (raw_dt as f32).clamp(0.0, 0.1);
         last_tick = now;
 
-        // Re-evaluate per-monitor pause state 4x/sec so minimizing a foreground
-        // window resumes full-FPS animation promptly while keeping DWM IPC light.
+        // Re-evaluate per-monitor pause state on WinEvent wake (minimize/foreground)
+        // or every 250ms so minimizing a maximized window immediately pre-renders
+        // the up-to-date desktop before the DWM minimize animation reveals it.
         let pause_interval = Duration::from_millis(250);
-        if now.duration_since(last_pause_scan) >= pause_interval {
+        let force_scan = take_force_pause_scan();
+        if force_scan || now.duration_since(last_pause_scan) >= pause_interval {
             last_pause_scan = now;
-            let states = evaluate_pause_states(&rt.displays, &config);
+            let ignore_hwnd = active_minimizing_hwnd(now);
+            let states = evaluate_pause_states(&rt.displays, &config, ignore_hwnd);
             match &mut rt.engine {
                 EngineRuntime::Shader { surfaces, .. } => {
                     for (idx, (_, state, _)) in surfaces.iter_mut().enumerate() {
@@ -490,7 +499,6 @@ fn worker_main(
                 shader,
                 surfaces,
             } => {
-                const BG_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
                 let any_active = surfaces
                     .iter()
                     .any(|(_, state, _)| *state == PauseState::Active);
@@ -498,12 +506,11 @@ fn worker_main(
                     .iter()
                     .any(|(_, state, _)| *state == PauseState::Occluded);
                 let any_unrendered = surfaces.iter().any(|(_, _, rendered)| !*rendered);
-                let bg_refresh_due =
-                    any_occluded && now.duration_since(last_bg_refresh) >= BG_REFRESH_INTERVAL;
 
-                // Keep the Moon (and gentle scene time) drifting while occluded by
-                // maximized desktop windows so minimizing them never causes a visible
-                // position jump.
+                // Keep the Moon (and scene time) advancing in memory while occluded
+                // by maximized windows without rendering low-FPS frames behind the dock.
+                // When the user minimizes the foreground window, `EVENT_SYSTEM_MINIMIZESTART`
+                // wakes us immediately and pre-renders the current frame at full FPS.
                 if any_active || any_occluded {
                     let speed = f64::from(config.shader_speed) / 100.0;
                     let step = if any_active { f64::from(dt) } else { raw_dt };
@@ -513,7 +520,7 @@ fn worker_main(
                     moon_progress = (moon_progress + raw_dt * speed / MOON_CROSSING_SECS) % 1.0;
                 }
 
-                if any_active || bg_refresh_due || any_unrendered {
+                if any_active || any_unrendered {
                     let target_audio = if config.audio_reactive {
                         telemetry.audio_peak().powf(0.75)
                     } else {
@@ -546,12 +553,7 @@ fn worker_main(
 
                     let mut render_failed = false;
                     for (idx, (surface, pause_state, rendered)) in surfaces.iter_mut().enumerate() {
-                        let should_render = match *pause_state {
-                            PauseState::Active => true,
-                            PauseState::Occluded => bg_refresh_due || !*rendered,
-                            PauseState::HardPaused => !*rendered,
-                        };
-                        if !should_render {
+                        if *pause_state != PauseState::Active && *rendered {
                             continue;
                         }
                         let (monitor_offset, display_index) =
@@ -593,9 +595,6 @@ fn worker_main(
                             }
                         }
                     }
-                    if bg_refresh_due && !render_failed {
-                        last_bg_refresh = now;
-                    }
                     if render_failed {
                         needs_rebuild = true;
                         wait_for_event_or_msg(wake_event, 500);
@@ -624,6 +623,96 @@ fn worker_main(
     }
 
     drop(runtime);
+}
+
+thread_local! {
+    static FORCE_PAUSE_SCAN: Cell<bool> = const { Cell::new(false) };
+    static MINIMIZING_HWND: Cell<(isize, Option<Instant>)> = const { Cell::new((0, None)) };
+}
+
+fn take_force_pause_scan() -> bool {
+    FORCE_PAUSE_SCAN.with(|flag| flag.replace(false))
+}
+
+fn active_minimizing_hwnd(now: Instant) -> isize {
+    MINIMIZING_HWND.with(|slot| {
+        let (hwnd, since) = slot.get();
+        if let Some(t) = since
+            && now.duration_since(t) < Duration::from_millis(600)
+        {
+            return hwnd;
+        }
+        if hwnd != 0 {
+            slot.set((0, None));
+        }
+        0
+    })
+}
+
+struct WinEventGuard {
+    minimize: HWINEVENTHOOK,
+    foreground: HWINEVENTHOOK,
+}
+
+impl WinEventGuard {
+    fn install() -> Self {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        // SAFETY: Out-of-context WinEvent hooks dispatched on this worker's own
+        // message loop and unhooked on `Drop` before the thread exits.
+        unsafe {
+            let minimize = SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART,
+                EVENT_SYSTEM_MINIMIZESTART,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                flags,
+            );
+            let foreground = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                flags,
+            );
+            Self {
+                minimize,
+                foreground,
+            }
+        }
+    }
+}
+
+impl Drop for WinEventGuard {
+    fn drop(&mut self) {
+        // SAFETY: Balancing hooks installed on this thread.
+        unsafe {
+            if !self.minimize.is_invalid() {
+                let _ = UnhookWinEvent(self.minimize);
+            }
+            if !self.foreground.is_invalid() {
+                let _ = UnhookWinEvent(self.foreground);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event == EVENT_SYSTEM_MINIMIZESTART && !hwnd.0.is_null() {
+        MINIMIZING_HWND.with(|slot| slot.set((hwnd.0 as isize, Some(Instant::now()))));
+    }
+    FORCE_PAUSE_SCAN.with(|flag| flag.set(true));
 }
 
 fn wait_for_event_or_msg(wake_event: isize, timeout_ms: u32) {

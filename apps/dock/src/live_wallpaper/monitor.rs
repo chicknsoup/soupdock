@@ -49,9 +49,13 @@ impl PauseState {
 }
 
 /// Evaluates the pause state for each monitor in `displays`, aligned 1:1.
+/// `ignore_hwnd` (when non-zero) is treated as already minimized/un-occluding
+/// so `EVENT_SYSTEM_MINIMIZESTART` can wake and pre-render the desktop before
+/// the DWM minimize animation finishes.
 pub fn evaluate_pause_states(
     displays: &[DisplayInfo],
     config: &LiveWallpaperConfig,
+    ignore_hwnd: isize,
 ) -> Vec<PauseState> {
     if displays.is_empty() {
         return Vec::new();
@@ -68,6 +72,7 @@ pub fn evaluate_pause_states(
 
     let mut ctx = PauseScanContext {
         own_pid: unsafe { GetCurrentProcessId() },
+        ignore_hwnd,
         displays,
         pause_on_fullscreen: config.pause_on_fullscreen,
         pause_on_maximized: config.pause_on_maximized,
@@ -117,6 +122,7 @@ fn is_on_battery_or_saver() -> bool {
 
 struct PauseScanContext<'a> {
     own_pid: u32,
+    ignore_hwnd: isize,
     displays: &'a [DisplayInfo],
     pause_on_fullscreen: bool,
     pause_on_maximized: bool,
@@ -130,6 +136,10 @@ unsafe extern "system" fn scan_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // Early out if every display is already hard-paused.
     if ctx.states.iter().all(|&s| s == PauseState::HardPaused) {
         return BOOL(0);
+    }
+
+    if ctx.ignore_hwnd != 0 && hwnd.0 as isize == ctx.ignore_hwnd {
+        return BOOL(1);
     }
 
     // SAFETY: Read-only Win32 window queries.
