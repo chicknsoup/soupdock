@@ -473,6 +473,7 @@ fn attention_rect(icon: Rect, scale: f32) -> Rect {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod attention_tests {
     use super::*;
     use muelle_core::{

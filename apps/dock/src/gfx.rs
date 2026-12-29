@@ -2179,6 +2179,31 @@ const fn rgb(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
+/// Foreground color of menu bar content, by theme.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ink {
+    /// Dark content for a light bar.
+    Dark,
+    /// Light content for a dark bar.
+    Light,
+}
+
+impl Ink {
+    fn color(self) -> D2D1_COLOR_F {
+        match self {
+            Self::Dark => rgb(0.0, 0.0, 0.0, 0.86),
+            Self::Light => rgb(1.0, 1.0, 1.0, 0.94),
+        }
+    }
+
+    fn faded(self) -> D2D1_COLOR_F {
+        match self {
+            Self::Dark => rgb(0.0, 0.0, 0.0, 0.5),
+            Self::Light => rgb(1.0, 1.0, 1.0, 0.55),
+        }
+    }
+}
+
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
@@ -2263,30 +2288,5 @@ mod recovery_tests {
             assert_eq!(width, baseline, "width drifted for {sample}");
         }
         Ok(())
-    }
-}
-
-/// Foreground color of menu bar content, by theme.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Ink {
-    /// Dark content for a light bar.
-    Dark,
-    /// Light content for a dark bar.
-    Light,
-}
-
-impl Ink {
-    fn color(self) -> D2D1_COLOR_F {
-        match self {
-            Self::Dark => rgb(0.0, 0.0, 0.0, 0.86),
-            Self::Light => rgb(1.0, 1.0, 1.0, 0.94),
-        }
-    }
-
-    fn faded(self) -> D2D1_COLOR_F {
-        match self {
-            Self::Dark => rgb(0.0, 0.0, 0.0, 0.5),
-            Self::Light => rgb(1.0, 1.0, 1.0, 0.55),
-        }
     }
 }

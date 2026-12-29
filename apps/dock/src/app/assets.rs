@@ -211,9 +211,8 @@ impl App {
                 })
                 || windows.iter().any(|window| window.app_id == id)
         });
-        self.icon_redraw_at.retain(|id, _| {
-            windows.iter().any(|window| window.app_id == *id)
-        });
+        self.icon_redraw_at
+            .retain(|id, _| windows.iter().any(|window| window.app_id == *id));
     }
 
     pub(super) fn window_icon_target(&self, id: &str) -> Option<isize> {

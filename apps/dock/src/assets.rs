@@ -53,16 +53,20 @@ pub struct Visuals {
 
 impl Visuals {
     pub fn new(window: HWND, message: u32) -> Result<Self> {
-        Self::start(window, message, |id, variant, target| {
-            match IconCache::default().get_variant_for_window(id, variant, target, ICON_SIZE) {
+        Self::start(
+            window,
+            message,
+            |id, variant, target| match IconCache::default()
+                .get_variant_for_window(id, variant, target, ICON_SIZE)
+            {
                 Ok(visual) => Some(visual),
                 Err(muelle_shell::icons::IconError::WindowBusy(_)) => None,
                 Err(error) => {
                     eprintln!("muelle: {error}");
                     None
                 }
-            }
-        })
+            },
+        )
     }
 
     fn start(
@@ -147,12 +151,26 @@ impl Visuals {
         variant: &'static str,
         window: Option<isize>,
     ) -> Option<&AppVisual> {
+        let generation = self.generations.get(id).copied().unwrap_or(0);
         let request = Request {
             id: id.to_owned(),
             variant,
             window,
-            generation: self.generations.get(id).copied().unwrap_or(0),
+            generation,
         };
+        // When a runtime-host app closes and moves to Recent (`window` becomes
+        // `None`), keep the custom icon and title already loaded from its live
+        // window instead of reverting to the generic `.exe` fallback.
+        if window.is_none()
+            && self.ready.iter().any(|(old, visual)| {
+                old.id == request.id
+                    && old.variant == request.variant
+                    && old.generation == generation
+                    && visual.is_some()
+            })
+        {
+            return self.cached(&request);
+        }
         if !self.ready.contains_key(&request)
             && !self.pending.contains(&request)
             && self.requests.try_send(request.clone()).is_ok()
@@ -581,13 +599,51 @@ mod tests {
             changed.extend(visuals.collect());
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(changed.is_empty(), "transient timeout must not trigger flicker");
+        assert!(
+            changed.is_empty(),
+            "transient timeout must not trigger flicker"
+        );
         assert_eq!(
             visuals
                 .peek("python.exe", "")
                 .map(|visual| visual.icon.bgra[0]),
             Some(42)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn closing_runtime_host_window_keeps_custom_icon_and_title_for_recent() -> Result<()> {
+        let mut visuals = Visuals::start(HWND::default(), 0, |_, _, window| {
+            let (name, tag) = match window {
+                Some(_) => ("BaseLooter v1.5.0", 77),
+                None => ("Python", 1),
+            };
+            Some(AppVisual {
+                name: name.into(),
+                icon: muelle_shell::icons::IconImage {
+                    width: 1,
+                    height: 1,
+                    bgra: vec![tag, 0, 0, 255],
+                },
+                unbadged: None,
+                avatar: None,
+            })
+        })?;
+        visuals.get_for_window("python.exe", "", Some(10));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !visuals.pending.is_empty() && Instant::now() < deadline {
+            visuals.collect();
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Window closes and moves to Recent (`window == None`): must keep the
+        // custom icon and title without enqueueing a fallback `.exe` load.
+        let recent = visuals
+            .get_for_window("python.exe", "", None)
+            .ok_or_else(|| anyhow::anyhow!("recent visual missing"))?;
+        assert_eq!(recent.name, "BaseLooter v1.5.0");
+        assert_eq!(recent.icon.bgra[0], 77);
+        assert!(visuals.pending.is_empty());
         Ok(())
     }
 

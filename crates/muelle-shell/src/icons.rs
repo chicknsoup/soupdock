@@ -237,13 +237,17 @@ pub fn uses_window_icon(id: &str) -> bool {
             | "cscript"
             | "wish"
             | "dotnet"
-    ) || stem
-        .strip_prefix("python")
-        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.' || c == 'w'))
-        || stem
-            .strip_prefix("wish")
-            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.' || c == 't'))
-        || stem.starts_with("autohotkey")
+    ) || stem.strip_prefix("python").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == 'w')
+    }) || stem.strip_prefix("wish").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == 't')
+    }) || stem.starts_with("autohotkey")
 }
 
 /// Outcome of querying a live window's runtime icon.
