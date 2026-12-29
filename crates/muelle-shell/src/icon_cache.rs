@@ -66,6 +66,32 @@ impl IconCache {
         self.get_variant(id, "", size)
     }
 
+    /// Like [`get_variant`](Self::get_variant), but when `id` is a shared
+    /// runtime host (such as `electron.exe` or `python.exe`) without a kept
+    /// custom shortcut and `window` is live, prefers the runtime icon attached
+    /// to `window` without overwriting the on-disk `.exe` cache.
+    pub fn get_variant_for_window(
+        &self,
+        id: &str,
+        variant: &str,
+        window: Option<isize>,
+        size: u32,
+    ) -> Result<AppVisual, IconError> {
+        if let Some(hwnd) = window
+            && crate::icons::uses_window_icon(id)
+            && crate::pins::kept_shortcut_for(id).is_none()
+            && let Some(icon) = crate::icons::window_icon(hwnd)
+        {
+            return Ok(AppVisual {
+                name: display_name(id),
+                icon,
+                unbadged: None,
+                avatar: None,
+            });
+        }
+        self.get_variant(id, variant, size)
+    }
+
     /// Like [`get`](Self::get), but stores each `variant` separately for items
     /// whose icon depends on their state, such as an empty or full recycle bin.
     pub fn get_variant(&self, id: &str, variant: &str, size: u32) -> Result<AppVisual, IconError> {

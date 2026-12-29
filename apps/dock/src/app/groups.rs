@@ -76,7 +76,8 @@ impl App {
             .unwrap_or_default();
         let mut items = Vec::with_capacity(apps.len());
         for app in apps {
-            let visual = self.icons.get(&app, "");
+            let window = self.window_icon_target(&app);
+            let visual = self.icons.get_for_window(&app, "", window);
             let icon = visual
                 .and_then(|visual| {
                     self.gfx

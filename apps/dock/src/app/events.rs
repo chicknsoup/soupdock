@@ -2499,8 +2499,15 @@ pub(super) unsafe extern "system" fn wndproc(
             }
             // Terminals and browsers retitle their windows many times a minute.
             // The dock shows no titles, so only a window it does not list yet
-            // (an app that declares its identity late) needs a new look.
-            HSHELL_REDRAW if is_tracked(l.0) => {}
+            // (an app that declares its identity late) needs a new look, except
+            // shared runtime hosts (Electron/Python) that may apply a custom
+            // window icon via WM_SETICON after creation.
+            HSHELL_REDRAW if is_tracked(l.0) => {
+                with_app("icono de ventana", |app| {
+                    app.on_window_redraw(l.0);
+                    Ok(())
+                });
+            }
             // The input language indicator of the menu bar.
             HSHELL_LANGUAGE => menu_bar_refresh(),
             code => {

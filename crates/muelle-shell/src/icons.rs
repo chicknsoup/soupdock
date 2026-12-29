@@ -3,7 +3,7 @@ use std::{fs, mem::size_of, path::Path};
 use thiserror::Error;
 use windows::{
     Win32::{
-        Foundation::{PROPERTYKEY, S_OK, SIZE},
+        Foundation::{HWND, LPARAM, PROPERTYKEY, S_OK, SIZE, WPARAM},
         Graphics::Gdi::{
             BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
             GetDIBits, GetObjectW, HBITMAP, ReleaseDC,
@@ -13,7 +13,11 @@ use windows::{
                 IShellItem, IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName,
                 SHDefExtractIconW, SIIGBF_ICONONLY,
             },
-            WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO},
+            WindowsAndMessaging::{
+                DestroyIcon, GCLP_HICON, GCLP_HICONSM, GET_CLASS_LONG_INDEX, GetClassLongPtrW,
+                GetIconInfo, HICON, ICON_BIG, ICON_SMALL, ICONINFO, IsWindow, SMTO_ABORTIFHUNG,
+                SendMessageTimeoutW, WM_GETICON,
+            },
         },
     },
     core::{GUID, HSTRING, Interface},
@@ -204,6 +208,94 @@ pub fn load_icon_at(path: &str, index: i32, size: u32) -> Result<IconImage, Icon
     icon_at(path, index, size).ok_or_else(|| IconError::Pixels(format!("{path},{index}")))
 }
 
+/// `true` when `id` is a shared runtime/interpreter executable (such as
+/// `electron.exe`, `python.exe`, `javaw.exe`) whose own `.exe` resource icon
+/// is the runtime's generic logo rather than the hosted app's custom icon.
+#[must_use]
+pub fn uses_window_icon(id: &str) -> bool {
+    if !crate::tracker::is_program(id) {
+        return false;
+    }
+    let file = id.rsplit(['\\', '/']).next().unwrap_or(id);
+    let stem = file[..file.len() - 4].to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "electron"
+            | "nw"
+            | "python"
+            | "pythonw"
+            | "py"
+            | "pyw"
+            | "java"
+            | "javaw"
+            | "node"
+            | "deno"
+            | "bun"
+            | "wscript"
+            | "cscript"
+            | "wish"
+            | "dotnet"
+    ) || stem
+        .strip_prefix("python")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.' || c == 'w'))
+        || stem
+            .strip_prefix("wish")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.' || c == 't'))
+        || stem.starts_with("autohotkey")
+}
+
+/// Reads the live runtime icon attached to `hwnd` (`WM_GETICON` / class
+/// `HICON`), as the Windows taskbar does for apps that set a custom icon at
+/// runtime (e.g. Electron `BrowserWindow({ icon })`, Python Tkinter/PyQt).
+///
+/// Uses `SendMessageTimeoutW` with `SMTO_ABORTIFHUNG` so a hung window never
+/// blocks the caller.
+#[must_use]
+pub fn window_icon(hwnd: isize) -> Option<IconImage> {
+    if hwnd == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd as *mut _);
+    // SAFETY: Read-only handle check.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return None;
+    }
+    let candidates = [
+        query_window_icon(hwnd, ICON_BIG),
+        query_window_icon(hwnd, ICON_SMALL),
+        class_icon(hwnd, GCLP_HICON),
+        class_icon(hwnd, GCLP_HICONSM),
+    ];
+    candidates.into_iter().flatten().find_map(icon_image)
+}
+
+fn query_window_icon(hwnd: HWND, kind: u32) -> Option<HICON> {
+    let mut raw = 0usize;
+    // SAFETY: `hwnd` was validated with `IsWindow`; `SendMessageTimeoutW`
+    // aborts if the target thread is hung and writes one pointer-sized value.
+    // The returned `HICON` is owned by the target window and must not be
+    // destroyed by us.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETICON,
+            WPARAM(kind as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            100,
+            Some(&raw mut raw),
+        )
+    };
+    (ok.0 != 0 && raw != 0).then_some(HICON(raw as *mut _))
+}
+
+fn class_icon(hwnd: HWND, index: GET_CLASS_LONG_INDEX) -> Option<HICON> {
+    // SAFETY: `hwnd` was validated with `IsWindow`; read-only class query.
+    // The returned `HICON` is owned by the window class.
+    let raw = unsafe { GetClassLongPtrW(hwnd, index) };
+    (raw != 0).then_some(HICON(raw as *mut _))
+}
+
 fn icon_at(path: &str, index: i32, size: u32) -> Option<IconImage> {
     let mut icon = HICON::default();
     // SAFETY: The path lives for the call, which writes one icon handle we own.
@@ -382,6 +474,30 @@ mod tests {
         let mut bgra = [200, 100, 50, 128, 10, 20, 30, 255, 90, 90, 90, 0];
         premultiply(&mut bgra);
         assert_eq!(bgra, [100, 50, 25, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn shared_runtime_hosts_use_window_icons_and_normal_apps_do_not() {
+        for host in [
+            r"C:\dev\app\node_modules\electron\dist\electron.exe",
+            r"C:\Python312\python.exe",
+            r"C:\Python312\pythonw.exe",
+            r"C:\Users\me\AppData\Local\Programs\Python\Python311\python3.11.exe",
+            r"C:\Program Files\Java\bin\javaw.exe",
+            r"C:\tools\nw\nw.exe",
+            r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe",
+        ] {
+            assert!(uses_window_icon(host), "expected runtime host: {host}");
+        }
+        for app in [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Users\me\Desktop\MyApp.lnk",
+            r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+        ] {
+            assert!(!uses_window_icon(app), "expected non-host: {app}");
+        }
+        assert!(window_icon(0).is_none());
     }
 
     #[test]

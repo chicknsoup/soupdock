@@ -31,6 +31,7 @@ const ICON_SIZE: u32 = 256;
 struct Request {
     id: String,
     variant: &'static str,
+    window: Option<isize>,
     generation: u64,
 }
 
@@ -52,9 +53,9 @@ pub struct Visuals {
 
 impl Visuals {
     pub fn new(window: HWND, message: u32) -> Result<Self> {
-        Self::start(window, message, |id, variant| {
+        Self::start(window, message, |id, variant, target| {
             IconCache::default()
-                .get_variant(id, variant, ICON_SIZE)
+                .get_variant_for_window(id, variant, target, ICON_SIZE)
                 .inspect_err(|error| eprintln!("muelle: {error}"))
                 .ok()
         })
@@ -63,7 +64,7 @@ impl Visuals {
     fn start(
         window: HWND,
         message: u32,
-        load: impl Fn(&str, &str) -> Option<AppVisual> + Send + Sync + 'static,
+        load: impl Fn(&str, &str, Option<isize>) -> Option<AppVisual> + Send + Sync + 'static,
     ) -> Result<Self> {
         let (requests, incoming) = sync_channel::<Request>(QUEUE_CAPACITY);
         let (outgoing, results) = sync_channel(QUEUE_CAPACITY);
@@ -91,7 +92,7 @@ impl Visuals {
                         // Never hold the queue mutex while calling shell extensions.
                         let visual = com
                             .is_ok()
-                            .then(|| load(&request.id, request.variant))
+                            .then(|| load(&request.id, request.variant, request.window))
                             .flatten();
                         if outgoing.send(Loaded { request, visual }).is_err() {
                             break;
@@ -130,9 +131,22 @@ impl Visuals {
 
     /// Never waits for disk, COM or a worker, even when the queue is full.
     pub fn get(&mut self, id: &str, variant: &'static str) -> Option<&AppVisual> {
+        self.get_for_window(id, variant, None)
+    }
+
+    /// Like [`get`](Self::get), passing a live `window` handle so shared
+    /// runtime hosts (`electron.exe`, `python.exe`, etc.) can display the
+    /// custom icon attached to that window.
+    pub fn get_for_window(
+        &mut self,
+        id: &str,
+        variant: &'static str,
+        window: Option<isize>,
+    ) -> Option<&AppVisual> {
         let request = Request {
             id: id.to_owned(),
             variant,
+            window,
             generation: self.generations.get(id).copied().unwrap_or(0),
         };
         if !self.ready.contains_key(&request)
@@ -150,6 +164,7 @@ impl Visuals {
         self.cached(&Request {
             id: id.to_owned(),
             variant,
+            window: None,
             generation: self.generations.get(id).copied().unwrap_or(0),
         })
     }
@@ -256,7 +271,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_profile_refresh_reuses_its_avatar_and_needs_no_recomposition() -> Result<()> {
-        let mut visuals = Visuals::start(HWND::default(), 0, |_, _| {
+        let mut visuals = Visuals::start(HWND::default(), 0, |_, _, _| {
             let image = muelle_shell::icons::IconImage {
                 width: 1,
                 height: 1,
@@ -307,7 +322,7 @@ mod tests {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let release = Arc::clone(&gate);
         let counter = Arc::clone(&calls);
-        let mut visuals = Visuals::start(HWND::default(), 0, move |_, _| {
+        let mut visuals = Visuals::start(HWND::default(), 0, move |_, _, _| {
             let version = counter.fetch_add(1, Ordering::Relaxed);
             if version == 0 {
                 let _ = started.send(());
@@ -374,7 +389,7 @@ mod tests {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let release = Arc::clone(&gate);
         let (started, waiting) = channel();
-        let mut visuals = Visuals::start(HWND::default(), 0, move |id, _| {
+        let mut visuals = Visuals::start(HWND::default(), 0, move |id, _, _| {
             let _ = started.send(id.to_owned());
             let (lock, wake) = &*gate;
             let open = lock
@@ -414,7 +429,7 @@ mod tests {
 
     #[test]
     fn completed_variants_are_cached_without_reloading_or_mixing_them() -> Result<()> {
-        let mut visuals = Visuals::start(HWND::default(), 0, |_, variant| {
+        let mut visuals = Visuals::start(HWND::default(), 0, |_, variant, _| {
             Some(AppVisual {
                 name: variant.to_owned(),
                 icon: muelle_shell::icons::IconImage {
@@ -448,6 +463,57 @@ mod tests {
         assert!(visuals.pending.is_empty());
         visuals.retain(|_| false);
         assert!(visuals.ready.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn changing_window_handle_reloads_runtime_icon_without_blanking() -> Result<()> {
+        let mut visuals = Visuals::start(HWND::default(), 0, |_, _, window| {
+            let tag = window.unwrap_or(0) as u8;
+            Some(AppVisual {
+                name: format!("win-{tag}"),
+                icon: muelle_shell::icons::IconImage {
+                    width: 1,
+                    height: 1,
+                    bgra: vec![tag, 0, 0, 255],
+                },
+                unbadged: None,
+                avatar: None,
+            })
+        })?;
+        visuals.get_for_window("electron.exe", "", Some(10));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !visuals.pending.is_empty() && Instant::now() < deadline {
+            visuals.collect();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            visuals
+                .peek("electron.exe", "")
+                .map(|visual| visual.icon.bgra[0]),
+            Some(10)
+        );
+        // Switching to a different live window keeps the previous pixels
+        // visible until the replacement arrives.
+        assert_eq!(
+            visuals
+                .get_for_window("electron.exe", "", Some(20))
+                .map(|visual| visual.icon.bgra[0]),
+            Some(10)
+        );
+        let mut changed = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !visuals.pending.is_empty() && Instant::now() < deadline {
+            changed.extend(visuals.collect());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(changed, vec!["electron.exe".to_owned()]);
+        assert_eq!(
+            visuals
+                .peek("electron.exe", "")
+                .map(|visual| visual.icon.bgra[0]),
+            Some(20)
+        );
         Ok(())
     }
 

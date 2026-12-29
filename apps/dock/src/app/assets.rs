@@ -54,7 +54,8 @@ impl App {
                 // Every app is asked for, not only the four on the tile: the
                 // unfolded group shows them all.
                 for member in &entry.members {
-                    let _ = self.icons.get(member, "");
+                    let window = self.window_icon_target(member);
+                    let _ = self.icons.get_for_window(member, "", window);
                 }
                 let images: Vec<Option<&IconImage>> = entry
                     .members
@@ -116,7 +117,8 @@ impl App {
             let visual = if id == START_ID || id == CLIPBOARD_ID || window_of(id).is_some() {
                 None
             } else {
-                self.icons.get(id, variant)
+                let window = self.window_icon_target(id);
+                self.icons.get_for_window(id, variant, window)
             };
             if self.assets.contains_key(id) {
                 continue;
@@ -167,7 +169,11 @@ impl App {
             let icon = visual
                 .and_then(|visual| {
                     let image = visual.unbadged.as_ref().unwrap_or(&visual.icon);
-                    let side = wanted.min(image.width);
+                    let side = if icon_style.shape == muelle_config::IconShape::Original {
+                        wanted.min(image.width)
+                    } else {
+                        wanted
+                    };
                     self.gfx
                         .icon_brush_styled(image, side, icon_style, light)
                         .inspect_err(|error| eprintln!("muelle: icono de `{id}`: {error:#}"))
@@ -205,6 +211,30 @@ impl App {
                 })
                 || windows.iter().any(|window| window.app_id == id)
         });
+    }
+
+    pub(super) fn window_icon_target(&self, id: &str) -> Option<isize> {
+        muelle_shell::icons::uses_window_icon(id).then(|| {
+            self.windows
+                .iter()
+                .find(|window| window.app_id == id)
+                .map(|window| window.hwnd)
+        })?
+    }
+
+    pub(super) fn on_window_redraw(&mut self, hwnd: isize) {
+        let Some(id) = self
+            .windows
+            .iter()
+            .find(|window| window.hwnd == hwnd)
+            .map(|window| window.app_id.clone())
+        else {
+            return;
+        };
+        if muelle_shell::icons::uses_window_icon(&id) {
+            self.icons.invalidate(&id);
+            let _ = self.icons.get_for_window(&id, "", Some(hwnd));
+        }
     }
 
     pub(super) fn assets_ready(&mut self) -> Result<()> {
