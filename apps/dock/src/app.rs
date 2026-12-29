@@ -754,6 +754,7 @@ pub(crate) struct App {
     last_rects: HashMap<isize, RECT>,
     entries: Vec<Entry>,
     icons: Visuals,
+    icon_redraw_at: HashMap<String, Instant>,
     downloads: Option<String>,
     bin_full: bool,
     _bin_watch: Option<BinWatch>,

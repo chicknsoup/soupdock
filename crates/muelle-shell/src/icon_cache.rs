@@ -80,14 +80,34 @@ impl IconCache {
         if let Some(hwnd) = window
             && crate::icons::uses_window_icon(id)
             && crate::pins::kept_shortcut_for(id).is_none()
-            && let Some(icon) = crate::icons::window_icon(hwnd)
         {
-            return Ok(AppVisual {
-                name: display_name(id),
-                icon,
-                unbadged: None,
-                avatar: None,
-            });
+            let window_title = || {
+                let title = crate::tracker::title(hwnd);
+                let trimmed = title.trim();
+                if trimmed.is_empty() {
+                    display_name(id)
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            match crate::icons::window_icon_result(hwnd) {
+                crate::icons::WindowIcon::Found(icon) => {
+                    return Ok(AppVisual {
+                        name: window_title(),
+                        icon,
+                        unbadged: None,
+                        avatar: None,
+                    });
+                }
+                crate::icons::WindowIcon::TimedOut => {
+                    return Err(IconError::WindowBusy(id.to_owned()));
+                }
+                crate::icons::WindowIcon::None => {
+                    let mut visual = self.get_variant(id, variant, size)?;
+                    visual.name = window_title();
+                    return Ok(visual);
+                }
+            }
         }
         self.get_variant(id, variant, size)
     }

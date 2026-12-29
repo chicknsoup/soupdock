@@ -183,7 +183,7 @@ impl App {
             let name = visual.map_or_else(|| fallback_name(id), |visual| visual.name.clone());
             let label = self
                 .gfx
-                .label_brush(&name, scale, light, edge)
+                .label_brush(&shorten(&name, WINDOW_TITLE_CHARS), scale, light, edge)
                 .inspect_err(|error| eprintln!("muelle: etiqueta de `{id}`: {error:#}"))
                 .ok();
             self.assets.insert(
@@ -211,15 +211,28 @@ impl App {
                 })
                 || windows.iter().any(|window| window.app_id == id)
         });
+        self.icon_redraw_at.retain(|id, _| {
+            windows.iter().any(|window| window.app_id == *id)
+        });
     }
 
     pub(super) fn window_icon_target(&self, id: &str) -> Option<isize> {
-        muelle_shell::icons::uses_window_icon(id).then(|| {
-            self.windows
-                .iter()
-                .find(|window| window.app_id == id)
-                .map(|window| window.hwnd)
-        })?
+        if !muelle_shell::icons::uses_window_icon(id) {
+            return None;
+        }
+        // Use creation-ordered `preview_order` so focus/Z-order changes between
+        // multiple windows of the same host (e.g. a Python GUI + console) never
+        // flip the target HWND back and forth.
+        self.preview_order
+            .windows_of(&self.windows, id)
+            .into_iter()
+            .next()
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .find(|window| window.app_id == id)
+                    .map(|window| window.hwnd)
+            })
     }
 
     pub(super) fn on_window_redraw(&mut self, hwnd: isize) {
@@ -231,10 +244,23 @@ impl App {
         else {
             return;
         };
-        if muelle_shell::icons::uses_window_icon(&id) {
-            self.icons.invalidate(&id);
-            let _ = self.icons.get_for_window(&id, "", Some(hwnd));
+        if !muelle_shell::icons::uses_window_icon(&id) {
+            return;
         }
+        let Some(target) = self.window_icon_target(&id) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self
+            .icon_redraw_at
+            .get(&id)
+            .is_some_and(|last| now.duration_since(*last) < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.icon_redraw_at.insert(id.clone(), now);
+        self.icons.invalidate(&id);
+        let _ = self.icons.get_for_window(&id, "", Some(target));
     }
 
     pub(super) fn assets_ready(&mut self) -> Result<()> {

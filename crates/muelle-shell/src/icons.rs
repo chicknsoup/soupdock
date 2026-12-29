@@ -33,6 +33,8 @@ pub enum IconError {
     },
     #[error("no se pudieron leer los píxeles del icono de `{0}`")]
     Pixels(String),
+    #[error("la ventana de `{0}` no respondió a tiempo para su icono")]
+    WindowBusy(String),
 }
 
 /// Square BGRA icon with premultiplied alpha and top-to-bottom rows.
@@ -244,6 +246,23 @@ pub fn uses_window_icon(id: &str) -> bool {
         || stem.starts_with("autohotkey")
 }
 
+/// Outcome of querying a live window's runtime icon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowIcon {
+    Found(IconImage),
+    None,
+    /// `SendMessageTimeoutW` timed out because the target window's UI thread
+    /// was busy; callers should keep any previously loaded icon rather than
+    /// falling back to the generic host `.exe` icon.
+    TimedOut,
+}
+
+enum QueryIcon {
+    Found(HICON),
+    Empty,
+    TimedOut,
+}
+
 /// Reads the live runtime icon attached to `hwnd` (`WM_GETICON` / class
 /// `HICON`), as the Windows taskbar does for apps that set a custom icon at
 /// runtime (e.g. Electron `BrowserWindow({ icon })`, Python Tkinter/PyQt).
@@ -252,24 +271,47 @@ pub fn uses_window_icon(id: &str) -> bool {
 /// blocks the caller.
 #[must_use]
 pub fn window_icon(hwnd: isize) -> Option<IconImage> {
+    match window_icon_result(hwnd) {
+        WindowIcon::Found(image) => Some(image),
+        WindowIcon::None | WindowIcon::TimedOut => None,
+    }
+}
+
+/// Like [`window_icon`], distinguishing a transient timeout from a window that
+/// genuinely has no custom icon.
+#[must_use]
+pub fn window_icon_result(hwnd: isize) -> WindowIcon {
     if hwnd == 0 {
-        return None;
+        return WindowIcon::None;
     }
     let hwnd = HWND(hwnd as *mut _);
     // SAFETY: Read-only handle check.
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-        return None;
+        return WindowIcon::None;
     }
-    let candidates = [
-        query_window_icon(hwnd, ICON_BIG),
-        query_window_icon(hwnd, ICON_SMALL),
-        class_icon(hwnd, GCLP_HICON),
-        class_icon(hwnd, GCLP_HICONSM),
-    ];
-    candidates.into_iter().flatten().find_map(icon_image)
+    for kind in [ICON_BIG, ICON_SMALL] {
+        match query_window_icon(hwnd, kind) {
+            QueryIcon::Found(hicon) => {
+                if let Some(image) = icon_image(hicon) {
+                    return WindowIcon::Found(image);
+                }
+            }
+            // Do not fall through to the class icon (which on Python/Electron
+            // hosts is often the generic runtime logo) when the app is merely
+            // busy handling a frame.
+            QueryIcon::TimedOut => return WindowIcon::TimedOut,
+            QueryIcon::Empty => {}
+        }
+    }
+    for index in [GCLP_HICON, GCLP_HICONSM] {
+        if let Some(image) = class_icon(hwnd, index).and_then(icon_image) {
+            return WindowIcon::Found(image);
+        }
+    }
+    WindowIcon::None
 }
 
-fn query_window_icon(hwnd: HWND, kind: u32) -> Option<HICON> {
+fn query_window_icon(hwnd: HWND, kind: u32) -> QueryIcon {
     let mut raw = 0usize;
     // SAFETY: `hwnd` was validated with `IsWindow`; `SendMessageTimeoutW`
     // aborts if the target thread is hung and writes one pointer-sized value.
@@ -282,11 +324,17 @@ fn query_window_icon(hwnd: HWND, kind: u32) -> Option<HICON> {
             WPARAM(kind as usize),
             LPARAM(0),
             SMTO_ABORTIFHUNG,
-            100,
+            250,
             Some(&raw mut raw),
         )
     };
-    (ok.0 != 0 && raw != 0).then_some(HICON(raw as *mut _))
+    if ok.0 == 0 {
+        QueryIcon::TimedOut
+    } else if raw != 0 {
+        QueryIcon::Found(HICON(raw as *mut _))
+    } else {
+        QueryIcon::Empty
+    }
 }
 
 fn class_icon(hwnd: HWND, index: GET_CLASS_LONG_INDEX) -> Option<HICON> {

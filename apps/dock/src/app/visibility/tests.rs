@@ -84,6 +84,7 @@ impl Fixture {
             last_rects: HashMap::new(),
             entries: Vec::new(),
             icons: Visuals::new(visual, ASSETS_READY)?,
+            icon_redraw_at: HashMap::new(),
             downloads: None,
             bin_full: false,
             _bin_watch: None,

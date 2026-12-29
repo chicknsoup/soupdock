@@ -54,10 +54,14 @@ pub struct Visuals {
 impl Visuals {
     pub fn new(window: HWND, message: u32) -> Result<Self> {
         Self::start(window, message, |id, variant, target| {
-            IconCache::default()
-                .get_variant_for_window(id, variant, target, ICON_SIZE)
-                .inspect_err(|error| eprintln!("muelle: {error}"))
-                .ok()
+            match IconCache::default().get_variant_for_window(id, variant, target, ICON_SIZE) {
+                Ok(visual) => Some(visual),
+                Err(muelle_shell::icons::IconError::WindowBusy(_)) => None,
+                Err(error) => {
+                    eprintln!("muelle: {error}");
+                    None
+                }
+            }
         })
     }
 
@@ -191,6 +195,24 @@ impl Visuals {
                     .copied()
                     .unwrap_or(0)
             {
+                continue;
+            }
+            // If a refresh failed transiently (e.g. WindowBusy timeout), keep
+            // the previously loaded visual under the new request key instead
+            // of blanking or reverting to a generic icon.
+            if loaded.visual.is_none()
+                && let Some(existing) = self
+                    .ready
+                    .iter()
+                    .find(|(old, _)| {
+                        old.id == loaded.request.id && old.variant == loaded.request.variant
+                    })
+                    .and_then(|(_, visual)| visual.clone())
+            {
+                self.ready.retain(|old, _| {
+                    old.id != loaded.request.id || old.variant != loaded.request.variant
+                });
+                self.ready.insert(loaded.request, Some(existing));
                 continue;
             }
             let avatar = loaded
@@ -513,6 +535,58 @@ mod tests {
                 .peek("electron.exe", "")
                 .map(|visual| visual.icon.bgra[0]),
             Some(20)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn transient_reload_failure_keeps_previous_runtime_icon() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fail = Arc::new(AtomicBool::new(false));
+        let fail_flag = Arc::clone(&fail);
+        let mut visuals = Visuals::start(HWND::default(), 0, move |_, _, _| {
+            if fail_flag.load(Ordering::Relaxed) {
+                return None;
+            }
+            Some(AppVisual {
+                name: "app".into(),
+                icon: muelle_shell::icons::IconImage {
+                    width: 1,
+                    height: 1,
+                    bgra: vec![42, 0, 0, 255],
+                },
+                unbadged: None,
+                avatar: None,
+            })
+        })?;
+        visuals.get_for_window("python.exe", "", Some(10));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !visuals.pending.is_empty() && Instant::now() < deadline {
+            visuals.collect();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            visuals
+                .peek("python.exe", "")
+                .map(|visual| visual.icon.bgra[0]),
+            Some(42)
+        );
+        // Simulate a WindowBusy timeout on a redraw refresh.
+        fail.store(true, Ordering::Relaxed);
+        visuals.invalidate("python.exe");
+        visuals.get_for_window("python.exe", "", Some(10));
+        let mut changed = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !visuals.pending.is_empty() && Instant::now() < deadline {
+            changed.extend(visuals.collect());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(changed.is_empty(), "transient timeout must not trigger flicker");
+        assert_eq!(
+            visuals
+                .peek("python.exe", "")
+                .map(|visual| visual.icon.bgra[0]),
+            Some(42)
         );
         Ok(())
     }

@@ -279,6 +279,7 @@ pub fn run() -> Result<()> {
             last_rects: HashMap::new(),
             entries: Vec::new(),
             icons: Visuals::new(visual, ASSETS_READY)?,
+            icon_redraw_at: HashMap::new(),
             downloads: downloads_folder(),
             bin_full: false,
             _bin_watch: BinWatch::register(input, BIN_CHANGED),

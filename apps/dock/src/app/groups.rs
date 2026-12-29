@@ -133,9 +133,10 @@ impl App {
         let side = self.stage.as_ref().map_or(48.0, |stage| {
             (stage.icon * stage.magnifier.max_scale).round()
         });
+        let window = self.window_icon_target(&id);
         let brush = self
             .icons
-            .get(&id, "")
+            .get_for_window(&id, "", window)
             .and_then(|visual| {
                 self.gfx
                     .icon_brush(&visual.icon, (side as u32).min(visual.icon.width))

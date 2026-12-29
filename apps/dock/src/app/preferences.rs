@@ -466,9 +466,10 @@ impl App {
             .find(|window| window.hwnd == front)
             .map_or_else(explorer_id, |window| window.app_id.clone());
         if !self.names.contains_key(&id) {
+            let window = self.window_icon_target(&id);
             let name = self
                 .icons
-                .get(&id, "")
+                .get_for_window(&id, "", window)
                 .map_or_else(|| fallback_name(&id), |visual| visual.name.clone());
             self.names.insert(id.clone(), name);
         }
